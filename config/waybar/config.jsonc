@@ -1,0 +1,107 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 26,
+    "spacing": 0,
+    "margin-top": 0,
+    "margin-bottom": 0,
+
+    "modules-left": ["hyprland/workspaces", "hyprland/submap"],
+    "modules-center": ["hyprland/window"],
+    "modules-right": ["tray", "pulseaudio", "network", "memory", "cpu", "temperature", "battery", "clock"],
+
+    "hyprland/workspaces": {
+        "format": "{id}",
+        "on-click": "activate",
+        "sort-by-number": true,
+        "active-only": false
+    },
+
+    "hyprland/submap": {
+        "format": "  {}  ",
+        "tooltip": false
+    },
+
+    "hyprland/window": {
+        "format": "{title}",
+        "max-length": 70,
+        "separate-outputs": true
+    },
+
+    "tray": {
+        "spacing": 8
+    },
+
+    "pulseaudio": {
+        "format": "VOL {volume}%",
+        "format-muted": "VOL muted",
+        "format-bluetooth": "BT {volume}%",
+        "format-source": "",
+        "format-source-muted": "",
+        "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+        "on-click-right": "pavucontrol",
+        "scroll-step": 5
+    },
+
+    "network": {
+        "format-wifi": "W {essid} {signalStrength}%",
+        "format-ethernet": "ETH",
+        "format-disconnected": "W down",
+        "tooltip-format-wifi": "{essid}  {ipaddr}  {frequency}MHz",
+        "tooltip-format-ethernet": "{ifname}  {ipaddr}",
+        "on-click": "footclient -e nmtui"
+    },
+
+    "memory": {
+        "interval": 5,
+        "format": "MEM {used:0.1f}G",
+        "tooltip-format": "{used:0.1f}G / {total:0.1f}G   swap {swapUsed:0.1f}G",
+        "states": { "warning": 80, "critical": 92 }
+    },
+
+    "cpu": {
+        "interval": 5,
+        "format": "CPU {usage}%",
+        "on-click": "footclient -e htop"
+    },
+
+    "temperature": {
+        "thermal-zone": 7,
+        "interval": 5,
+        "critical-threshold": 90,
+        "format": "{temperatureC}C",
+        "format-critical": "{temperatureC}C !"
+    },
+
+    "battery": {
+        "interval": 10,
+        "states": { "warning": 20, "critical": 10 },
+        "format": "BAT {capacity}%",
+        "format-charging": "CHR {capacity}%",
+        "format-plugged": "AC {capacity}%",
+        "format-full": "FULL",
+        "tooltip-format": "{capacity}%  {timeTo}"
+    },
+
+    "clock": {
+        "interval": 30,
+        "format": "{:%a %b %d  %H:%M}",
+	"locale": "C",
+        "tooltip-format": "<tt><small>{calendar}</small></tt>",
+        "calendar": {
+            "mode": "month",
+            "on-scroll": 1,
+            "format": {
+                "months":  "<span color='#cdd6f4'><b>{}</b></span>",
+                "days":    "<span color='#cdd6f4'>{}</span>",
+                "weekdays":"<span color='#89b4fa'><b>{}</b></span>",
+                "today":   "<span color='#f38ba8'><b>{}</b></span>"
+            }
+        },
+        "actions": {
+            "on-click-right": "mode",
+            "on-scroll-up": "shift_up",
+            "on-scroll-down": "shift_down"
+        }
+    }
+}

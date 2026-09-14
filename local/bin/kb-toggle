@@ -1,0 +1,7 @@
+#!/bin/sh
+STATE="${XDG_RUNTIME_DIR:-/tmp}/wvkbd-shown"
+if [ -f "$STATE" ]; then
+    pkill -USR1 wvkbd-mobintl && rm -f "$STATE"
+else
+    pkill -USR2 wvkbd-mobintl && touch "$STATE"
+fi

@@ -1,0 +1,33 @@
+#!/bin/sh
+# /usr/local/sbin/build-llvm-kernel — clang + ThinLTO kernel from gentoo-sources,
+# seeded with the working dist-kernel config. Run as root AFTER first boot.
+# The GCC dist-kernel stays installed as the GRUB fallback.
+set -eu
+PATH="/usr/lib/llvm/22/bin:$PATH"
+export PATH
+cd /usr/src/linux
+
+if [ ! -f .config ]; then
+    if [ -f "/boot/config-$(uname -r)" ]; then
+        cp "/boot/config-$(uname -r)" .config
+    elif [ -r /proc/config.gz ]; then
+        zcat /proc/config.gz > .config
+    else
+        echo "No config to seed from. Boot the dist-kernel first." >&2; exit 1
+    fi
+fi
+
+make LLVM=1 LLVM_IAS=1 olddefconfig
+./scripts/config -d LTO_NONE -e LTO_CLANG_THIN
+make LLVM=1 LLVM_IAS=1 olddefconfig
+
+if ! grep -q '^CONFIG_LTO_CLANG_THIN=y' .config; then
+    echo "ThinLTO did not stick. Check: clang/ld.lld on PATH (env-update && . /etc/profile)," >&2
+    echo "and conflicting options (KASAN, GCOV). Nothing was built." >&2
+    exit 1
+fi
+
+make LLVM=1 LLVM_IAS=1 -j"$(nproc)"
+make LLVM=1 LLVM_IAS=1 modules_install
+make LLVM=1 LLVM_IAS=1 install      # installkernel -> dracut + grub-mkconfig
+echo "Done. Reboot and pick the non '-dist' entry in GRUB."

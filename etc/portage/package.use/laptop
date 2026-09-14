@@ -1,0 +1,74 @@
+# /etc/portage/package.use/laptop
+
+# Kernel: installkernel builds initramfs (dracut) and updates GRUB for every kernel.
+sys-kernel/installkernel dracut grub
+sys-kernel/gentoo-sources symlink
+
+# Audio: PipeWire replaces the PulseAudio daemon.
+media-video/pipewire sound-server pipewire-alsa
+
+# Browser — desktop USE + clang. LTO off: a Firefox LTO link on 16 GB is the
+# likeliest OOM of the whole install. Revisit later with swap.
+www-client/firefox -X openh264 hwaccel vpx opus hardened clang lto -wasm-sandbox
+
+# Media (desktop parity)
+media-video/ffmpeg vaapi vpx opus
+
+# Desktop parity
+sys-libs/ncurses unicode -gpm
+sys-auth/seatd server builtin
+# required by x11-libs/pango-1.57.1::gentoo
+# required by gui-wm/sway-1.12-r1::gentoo
+# required by sway (argument)
+>=media-libs/freetype-2.14.3 harfbuzz
+# required by net-print/libppd-2.1.1::gentoo[postscript]
+# required by net-print/cups-filters-2.0.1-r1::gentoo
+# required by cups-filters (argument)
+>=app-text/ghostscript-gpl-10.06.0-r2 cups
+# required by x11-misc/xdg-utils-1.2.1-r11::gentoo
+# required by net-print/cups-2.4.19::gentoo[X]
+# required by net-print/libcupsfilters-2.1.1-r1::gentoo
+# required by net-print/libppd-2.1.1::gentoo
+# required by net-print/cups-filters-2.0.1-r1::gentoo
+# required by cups-filters (argument)
+>=app-text/xmlto-0.0.28-r11 text
+# required by gnome-base/gnome-keyring-48.0-r1::gentoo
+# required by virtual/secret-service-0-r1::gentoo
+# required by app-crypt/libsecret-0.21.7::gentoo
+>=app-crypt/gcr-3.41.2-r2:0 gtk
+gui-apps/waybar -logind
+*/* -elogind
+# required by virtual/minizip-1.3.1::gentoo[-static-libs]
+# required by dev-libs/quazip-1.5::gentoo
+# required by games-action/prismlauncher-9.4-r1::gentoo
+# required by prismlauncher (argument)
+>=sys-libs/zlib-1.3.2-r1 minizip
+gui-apps/waybar network tray
+# required by dev-libs/libayatana-appindicator-0.5.94::gentoo
+# required by gui-apps/waybar-0.14.0::gentoo[tray]
+# required by @selected
+# required by @world (argument)
+>=dev-libs/libdbusmenu-16.04.0-r4 gtk3
+# required by dev-python/pyqt6-webengine-6.11.0::gentoo
+# required by www-client/qutebrowser-3.7.0::gentoo[python_single_target_python3_14]
+# required by qutebrowser (argument)
+>=dev-python/pyqt6-6.11.0-r1 qml webchannel
+# required by www-client/qutebrowser-3.7.0::gentoo[-python_single_target_python3_13,python_single_target_python3_14,-python_single_target_python3_12]
+# required by qutebrowser (argument)
+>=dev-qt/qtbase-6.11.1 icu
+# required by dev-qt/qtwebengine-6.11.1::gentoo
+# required by dev-python/pyqt6-webengine-6.11.0::gentoo
+# required by www-client/qutebrowser-3.7.0::gentoo[python_single_target_python3_14]
+# required by qutebrowser (argument)
+>=dev-libs/libxml2-2.15.3 icu
+dev-qt/qtbase icu
+www-client/firefox -telemetry -screencast -geckodriver -jack -openh264 -system-png clang lto pgo
+# required by www-client/firefox-140.15.0::gentoo[system-libvpx]
+# required by firefox (argument)
+>=media-libs/libvpx-1.16.0 postproc
+# required by www-client/firefox-140.15.0::gentoo[pgo,X]
+# required by firefox (argument)
+>=x11-base/xorg-server-21.1.24 xvfb
+# required by app-text/xournalpp-1.2.8::gentoo
+# required by app-text/xournalpp (argument)
+>=app-text/poppler-26.05.0-r1 cairo

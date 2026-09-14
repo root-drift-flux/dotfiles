@@ -1,0 +1,4 @@
+#!/bin/sh
+# install to /usr/local/sbin/suspend  (chmod 755, root:root)
+# doas rule (in doas.conf): permit nopass :wheel cmd /usr/local/sbin/suspend
+echo mem > /sys/power/state

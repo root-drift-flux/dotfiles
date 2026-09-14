@@ -1,0 +1,90 @@
+# package.accept_keywords# required by brightnessctl (argument)
+=app-misc/brightnessctl-0.5.1 ~amd64
+# required by fuzzel (argument)
+=gui-apps/fuzzel-1.14.1 ~amd64
+# required by yazi (argument)
+=app-misc/yazi-26.1.22 ~amd64
+# required by app-shells/zoxide (argument)
+=app-shells/zoxide-0.10.0 ~amd64
+# required by net-im/discordo (argument)
+=net-im/discordo-0_pre20251202-r1 ~amd64
+# required by gamemode (argument)
+=games-util/gamemode-1.8.2 ~amd64
+# required by gui-wm/river (argument)
+=gui-wm/river-0.4.8 ~amd64
+# required by gui-wm/labwc (argument)
+=gui-wm/labwc-0.20.2 ~amd64
+# required by gui-libs/hyprland-guiutils-0.2.2::hyproverlay
+# required by gui-wm/hyprland-0.56.2::hyproverlay[guiutils]
+# required by gui-wm/hyprland (argument)
+=gui-libs/hyprtoolkit-0.5.4 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-cpp/glaze-7.0.2 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=gui-libs/hyprutils-0.14.1 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=gui-libs/hyprwire-0.3.1 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-libs/wayland-protocols-1.49 ~amd64
+# required by dev-libs/wayland-protocols-1.49::gentoo
+# required by gui-libs/aquamarine-0.14.0::hyproverlay
+# required by gui-libs/hyprtoolkit-0.5.4::hyproverlay
+# required by gui-libs/hyprland-guiutils-0.2.2::hyproverlay
+# required by gui-wm/hyprland-0.56.2::hyproverlay[guiutils]
+# required by gui-wm/hyprland (argument)
+=dev-util/wayland-scanner-1.26.0 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=gui-libs/hyprcursor-0.1.13-r1 ~amd64
+# required by gui-wm/hyprland (argument)
+=gui-wm/hyprland-0.56.2 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-util/hyprwayland-scanner-0.4.6 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-libs/hyprlang-0.6.8 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay[guiutils]
+# required by gui-wm/hyprland (argument)
+=gui-libs/hyprland-guiutils-0.2.2 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-libs/hyprgraphics-0.5.1-r1 ~amd64
+# required by gui-wm/hyprland-0.56.2::hyproverlay
+# required by gui-wm/hyprland (argument)
+=dev-libs/hyprland-protocols-0.7.0 ~amd64
+# required by gui-libs/hyprtoolkit-0.5.4::hyproverlay
+# required by gui-libs/hyprland-guiutils-0.2.2::hyproverlay
+# required by gui-wm/hyprland-0.56.2::hyproverlay[guiutils]
+# required by gui-wm/hyprland (argument)
+=gui-libs/aquamarine-0.14.0 ~amd64
+# required by gui-apps/hypridle (argument)
+=gui-apps/hypridle-0.1.8 ~amd64
+# required by gui-apps/clipman (argument)
+=gui-apps/clipman-1.6.5-r2 ~amd64
+# required by gui-apps/hypridle-0.1.8::hyproverlay
+# required by gui-apps/hypridle (argument)
+=dev-cpp/sdbus-c++-2.3.1 ~amd64
+# required by media-fonts/nerdfonts (argument)
+=media-fonts/nerdfonts-3.5.1 ~amd64
+# required by app-misc/treefetch (argument)
+=app-misc/treefetch-2.0.0 ~amd64
+# required by app-misc/twertlefetch (argument)
+=app-misc/twertlefetch-1.1.0 ~amd64
+# required by app-misc/fetch (argument)
+=app-misc/fetch-2.3.0 ~amd64
+# required by gui-libs/xdg-desktop-portal-hyprland (argument)
+=gui-libs/xdg-desktop-portal-hyprland-1.4.1 ~amd64
+# required by www-client/firefox-153.2.0::gentoo
+# required by firefox (argument)
+=dev-libs/nss-3.129 ~amd64
+# required by www-client/firefox-153.2.0::gentoo
+# required by firefox (argument)
+=www-client/firefox-l10n-153.2.0 ~amd64
+# required by www-client/firefox-155.0.1::gentoo
+# required by www-client/firefox:rapid (argument)
+=www-client/firefox-l10n-155.0.1 ~amd64

@@ -1,0 +1,9 @@
+#!/bin/sh
+# install to /usr/local/bin/mi  (chmod 755)
+# Run a command under mimalloc, WITHOUT affecting the rest of the system.
+# Use for build tooling only (cargo, make, rustc, clang). NEVER for the
+# browser or any Mesa/GPU-accelerated app — the MI_SECURE=OFF release build
+# segfaults on foreign free() during Mesa LLVM init.
+# Verify the path once: equery files mimalloc | grep libmimalloc.so
+MIMALLOC_SO=/usr/lib64/libmimalloc.so
+exec env LD_PRELOAD="$MIMALLOC_SO" "$@"
