@@ -1,5 +1,0 @@
-#!/bin/sh
-exec lisgd -d /dev/input/event5 \
-  -g '3,LR,*,*,R,ws-prev' -g '3,RL,*,*,R,ws-next' \
-  -g '3,DU,*,*,R,kb-show' \
-  -g '3,UD,*,*,R,kb-hide'

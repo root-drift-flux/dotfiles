@@ -1,0 +1,9 @@
+#!/bin/sh
+CHOICE=$(printf 'Lock\nLogout\nSuspend\nReboot\nShutdown\n' | fuzzel --dmenu --prompt='power: ' --lines=5 --width=20)
+case "$CHOICE" in
+    Lock)     swaylock -f -c 1e1e2e ;;
+    Logout)   hyprctl dispatch 'hl.dsp.exit()' ;;
+    Suspend)  swaylock -f -c 1e1e2e; doas /usr/local/sbin/suspend ;;
+    Reboot)   doas /usr/local/sbin/power-reboot ;;
+    Shutdown) doas /usr/local/sbin/power-off ;;
+esac

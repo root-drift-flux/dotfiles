@@ -1,0 +1,16 @@
+#!/bin/sh
+DEV=""
+for d in /sys/class/input/event*; do
+    n=$(cat "$d/device/name" 2>/dev/null)
+    [ "$n" = "ELAN3233:00 04F3:4394" ] || continue
+    cand="/dev/input/$(basename "$d")"
+    [ -r "$cand" ] || continue
+    DEV="$cand"
+    break
+done
+[ -n "$DEV" ] || { echo "touchscreen not found or not readable" >&2; exit 1; }
+echo "using $DEV" >&2
+exec lisgd -d "$DEV" \
+  -g '3,LR,*,*,R,ws-prev' -g '3,RL,*,*,R,ws-next' \
+  -g '3,DU,*,*,R,kb-show' \
+  -g '3,UD,*,*,R,kb-hide'

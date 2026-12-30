@@ -1,0 +1,22 @@
+#!/bin/sh
+OUTDIR="$HOME/Videos"
+
+if pkill -INT -x wf-recorder; then
+    notify-send "Recording stopped" "Saved to $OUTDIR"
+    exit 0
+fi
+
+mkdir -p "$OUTDIR"
+FILE="$OUTDIR/$(date +%F_%H%M%S).mp4"
+
+AUDIO=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk -F'"' '/node.name/{print $2; exit}')
+[ -n "$AUDIO" ] && AUDIO="${AUDIO}.monitor"
+
+set -- -f "$FILE" -c h264_vaapi -d /dev/dri/renderD128 -C aac
+if [ -n "$AUDIO" ]; then
+    set -- "$@" --audio="$AUDIO"
+fi
+
+notify-send "Recording started" "$(basename "$FILE")"
+
+exec wf-recorder "$@"
