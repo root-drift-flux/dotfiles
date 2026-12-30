@@ -361,63 +361,144 @@ check_kernel_image() {
     return $((!ok))
 }
 
-list_initramfs() { # image kernel-release [new-config]
-    local image=$1 kv=$2 cfg=${3:-} ty needed=''
-    local -a decode
-    local trailer_matches trailer_count trailer_offset off rest expected trailing
+decode_initramfs_segment() { # image byte-offset decoder
+    local image=$1 offset=$2 decoder=$3
+    local -a cmd
+    case "$decoder" in
+        xz)   cmd=("$XZ" -dc --) ;;
+        zstd) cmd=("$ZSTD" -dc --) ;;
+        gzip) cmd=("$GZIP" -dc --) ;;
+        lz4)  cmd=("$LZ4" -dc --) ;;
+        cpio) cmd=(cat --) ;;
+        *) return 1 ;;
+    esac
+    if ((offset == 0)); then
+        "${cmd[@]}" "$image"
+    else
+        tail -c +$((offset + 1)) "$image" | "${cmd[@]}"
+    fi
+}
+
+first_nonzero_offset() { # image start-offset; prints absolute offset or nothing
+    local image=$1 start=$2 out
+    out=$( { od -An -v -tu1 -j "$start" "$image" 2>/dev/null | awk -v base="$start" '
+        { for (i = 1; i <= NF; i++) { if ($i != 0) { print base + count; exit } count++ } }
+    '; } || true )
+    printf '%s\n' "$out"
+}
+
+list_initramfs() { # image kernel-release [new-config] [require-modules]
+    local image=$1 kv=$2 cfg=${3:-} require_modules=${4:-1}
+    local offset=0 total_size ty needed decoder trailer_matches
+    local trailer_count trailer_offset off rest expected expected_abs trailing seg_list next_abs
     ARCHIVE_LIST=
     [[ -f "$image" && -s "$image" ]] || { fail "initramfs: missing or empty $image"; return 1; }
-    if ! ty=$($FILE -b "$image"); then fail 'initramfs: file inspection failed'; return 1; fi
-    case "$ty" in
-        *XZ*) decode=("$XZ" -dc --); needed=RD_XZ ;;
-        *Zstandard*) decode=("$ZSTD" -dc --); needed=RD_ZSTD ;;
-        *gzip*) decode=("$GZIP" -dc --); needed=RD_GZIP ;;
-        *LZ4*) decode=("$LZ4" -dc --); needed=RD_LZ4 ;;
-        *cpio*) decode=(cat --) ;;
-        *) fail "initramfs: unrecognised format: $ty"; return 1 ;;
-    esac
-    if [[ -n "$cfg" && -n "$needed" ]]; then
-        [[ $(config_value "$cfg" "$needed") == y ]] || { fail "initramfs: CONFIG_$needed is not y"; return 1; }
+    if ! total_size=$($STAT -c %s "$image"); then fail "initramfs: cannot stat $image"; return 1; fi
+    if [[ ! "$total_size" =~ ^[0-9]+$ ]]; then fail "initramfs: invalid size for $image"; return 1; fi
+
+    # Linux x86 boots can use an uncompressed early-microcode cpio archive followed by
+    # the main (usually compressed) initramfs archive. Validate every segment.
+    while ((offset < total_size)); do
+        if ((offset == 0)); then
+            if ! ty=$($FILE -b "$image"); then fail 'initramfs: file inspection failed'; return 1; fi
+        else
+            if ! ty=$($FILE -b - < <(tail -c +$((offset + 1)) "$image")); then
+                fail 'initramfs: file inspection failed'; return 1
+            fi
+        fi
+        needed=
+        case "$ty" in
+            *XZ*)        decoder=xz;   needed=RD_XZ ;;
+            *Zstandard*) decoder=zstd; needed=RD_ZSTD ;;
+            *gzip*)      decoder=gzip; needed=RD_GZIP ;;
+            *LZ4*)       decoder=lz4;  needed=RD_LZ4 ;;
+            *cpio*)      decoder=cpio ;;
+            *) fail "initramfs: unrecognised format: $ty"; return 1 ;;
+        esac
+        if [[ -n "$cfg" && -n "$needed" ]]; then
+            [[ $(config_value "$cfg" "$needed") == y ]] || { fail "initramfs: CONFIG_$needed is not y"; return 1; }
+        fi
+
+        if ! trailer_matches=$(decode_initramfs_segment "$image" "$offset" "$decoder" | grep -aEob '07070[12][0-9a-fA-F]{104}TRAILER!!!'); then
+            fail "initramfs: cannot completely list $image"
+            return 1
+        fi
+        trailer_count=0
+        trailer_offset=
+        while IFS=: read -r off rest; do
+            [[ -n "$off" ]] || continue
+            if ((trailer_count == 0)); then trailer_offset=$off; fi
+            trailer_count=$((trailer_count + 1))
+        done < <(printf '%s\n' "$trailer_matches")
+        if ((trailer_count == 0)); then
+            fail "initramfs: cannot completely list $image"
+            return 1
+        fi
+        expected=$(( ((trailer_offset + 124 + 3) / 4) * 4 ))
+
+        if [[ "$decoder" != cpio ]]; then
+            if ((trailer_count != 1)); then
+                fail "initramfs: concatenated or trailing cpio data in $image"
+                return 1
+            fi
+            if ! trailing=$(decode_initramfs_segment "$image" "$offset" "$decoder" | tail -c +$((expected + 1)) | tr -d '\000' | wc -c); then
+                fail "initramfs: cannot completely list $image"
+                return 1
+            fi
+            trailing=${trailing//[[:space:]]/}
+            if [[ ! "$trailing" =~ ^[0-9]+$ ]]; then
+                fail "initramfs: cannot completely list $image"
+                return 1
+            fi
+            if ((trailing != 0)); then
+                fail "initramfs: concatenated or trailing cpio data in $image"
+                return 1
+            fi
+            if ! seg_list=$(decode_initramfs_segment "$image" "$offset" "$decoder" | "$CPIO" -it); then
+                fail "initramfs: cannot completely list $image"
+                return 1
+            fi
+            expected_abs=$total_size
+        else
+            expected_abs=$((offset + expected))
+            if ((expected_abs > total_size)); then
+                fail "initramfs: cannot completely list $image"
+                return 1
+            fi
+            if ! seg_list=$("$CPIO" -it 2>/dev/null < <(tail -c +$((offset + 1)) "$image" | head -c "$expected")); then
+                fail "initramfs: cannot completely list $image"
+                return 1
+            fi
+            next_abs=$(first_nonzero_offset "$image" "$expected_abs")
+            if [[ -n "$next_abs" ]]; then
+                if ((next_abs % 4 != 0)); then
+                    fail "initramfs: broken padding in $image"
+                    return 1
+                fi
+                # Only the x86 early-microcode archive may precede another archive.
+                if ! grep -qx 'early_cpio' <<<"$seg_list"; then
+                    fail "initramfs: concatenated or trailing cpio data in $image"
+                    return 1
+                fi
+                expected_abs=$next_abs
+            else
+                expected_abs=$total_size
+            fi
+        fi
+        [[ -n "$seg_list" ]] || { fail 'initramfs: empty archive listing'; return 1; }
+        ARCHIVE_LIST=${ARCHIVE_LIST:+$ARCHIVE_LIST$'\n'}$seg_list
+        offset=$expected_abs
+    done
+
+    if [[ "$require_modules" == 1 ]]; then
+        if [[ $'\n'"$ARCHIVE_LIST"$'\n' != *$'\n'"lib/modules/${kv}/"* ]]; then
+            fail "initramfs: no lib/modules/$kv/ subtree"
+            return 1
+        fi
+        pass "initramfs: readable archive contains modules for $kv"
+    else
+        pass "initramfs: readable archive"
     fi
-    if ! trailer_matches=$("${decode[@]}" "$image" | grep -aEob '07070[12][0-9a-fA-F]{104}TRAILER!!!'); then
-        fail "initramfs: cannot completely list $image"
-        return 1
-    fi
-    trailer_count=0
-    trailer_offset=
-    while IFS=: read -r off rest; do
-        [[ -n "$off" ]] || continue
-        if ((trailer_count == 0)); then trailer_offset=$off; fi
-        trailer_count=$((trailer_count + 1))
-    done < <(printf '%s\n' "$trailer_matches")
-    if ((trailer_count != 1)); then
-        fail "initramfs: concatenated or trailing cpio data in $image"
-        return 1
-    fi
-    expected=$(( ((trailer_offset + 124 + 511) / 512) * 512 ))
-    if ! trailing=$("${decode[@]}" "$image" | tail -c +$((expected + 1)) | tr -d '\000' | wc -c); then
-        fail "initramfs: cannot completely list $image"
-        return 1
-    fi
-    trailing=${trailing//[[:space:]]/}
-    if [[ ! "$trailing" =~ ^[0-9]+$ ]]; then
-        fail "initramfs: cannot completely list $image"
-        return 1
-    fi
-    if ((trailing != 0)); then
-        fail "initramfs: concatenated or trailing cpio data in $image"
-        return 1
-    fi
-    if ! ARCHIVE_LIST=$("${decode[@]}" "$image" | "$CPIO" -it); then
-        fail "initramfs: cannot completely list $image"
-        return 1
-    fi
-    [[ -n "$ARCHIVE_LIST" ]] || { fail 'initramfs: empty archive listing'; return 1; }
-    if [[ $'\n'"$ARCHIVE_LIST"$'\n' != *$'\n'"lib/modules/${kv}/"* ]]; then
-        fail "initramfs: no lib/modules/$kv/ subtree"
-        return 1
-    fi
-    pass "initramfs: readable archive contains modules for $kv"
     return 0
 }
 
@@ -584,7 +665,11 @@ check_fallback_artifacts() {
                         ok=0
                     fi
                 else
-                    pass "fallback: running kernel has built-in root drivers; initramfs modules not required"
+                    if list_initramfs "$RUNNING_INITRAMFS" "$RUNNING_KV" "" 0; then
+                        pass "fallback: running kernel has built-in root drivers; initramfs modules not required"
+                    else
+                        ok=0
+                    fi
                 fi
             fi
         else
