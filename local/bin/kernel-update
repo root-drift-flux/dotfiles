@@ -584,9 +584,6 @@ autopromote_if_due() {
 main_build() {
     (( EUID == 0 || ALLOW_NONROOT )) || die "run as root ($ROOT_HINT kernel-update)"
     [[ -x "$PREFLIGHT" ]] || die "kernel-preflight missing or not executable: $PREFLIGHT"
-    if (( ! DRY )); then
-        command -v genkernel >/dev/null 2>&1 || die "genkernel missing: $ROOT_HINT emerge --ask sys-kernel/genkernel"
-    fi
     local RUNNING
     RUNNING=$(uname -r)
     WORK=$(mktemp -d "$WORK_ROOT/kernel-update.XXXXXX")
@@ -684,6 +681,11 @@ main_build() {
     zcat "$PROC_CONFIG" >"$KNOWN_GOOD"
     check_config_diff "$SRC" "$WORK/config.in" "$WORK/config.resolved" "$KNOWN_GOOD"
     detect_boot_stack
+    local USE_GENKERNEL=0
+    if command -v genkernel >/dev/null 2>&1; then USE_GENKERNEL=1; fi
+    if (( ! DRY && ! USE_GENKERNEL && INITRAMFS_USED )); then
+        die "genkernel not installed and this boot uses an initramfs; install sys-kernel/genkernel or boot an initramfs-free kernel first"
+    fi
     check_required "$WORK/config.resolved" "resolved config"
 
     step "space and mount checks"
@@ -718,30 +720,56 @@ main_build() {
     rm -f "$SRC/.config"   # wipe stale .config so genkernel uses --kernel-config
     mkdir -p "$WORK/boot"
 
-    step "genkernel build"
-    # NOTE: --bootloader=grub2 is intentionally OMITTED (grub-mkconfig races depmod /
-    # grub-probe module autoload and can wedge in D state). We run grub-mkconfig
-    # ourselves below after sync + udevadm settle, with visible stdout.
-    # --bootdir stages kernel/System.map/initramfs OUTSIDE /boot until checks pass.
-    local GENKERNEL_TARGET=all
-    if (( ! INITRAMFS_USED )); then GENKERNEL_TARGET=kernel; fi
-    local -a GENKERNEL_ARGS=(
-        --kernel-config="$WORK/config.in"
-        --kernel-localversion="$LV"
-        --bootdir="$WORK/boot"
-        --no-mrproper
-        --clean
-        --logfile="$LOG"
-        --makeopts="-j$(nproc)"
-        "${KERNEL_TC_ARGS[@]}"
-    )
-    if (( VERBOSE )); then
-        GENKERNEL_ARGS+=( --loglevel=5 )
-        genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" || die "genkernel failed, see $LOG"
+    if (( USE_GENKERNEL )); then
+        step "genkernel build"
+        # NOTE: --bootloader=grub2 is intentionally OMITTED (grub-mkconfig races depmod /
+        # grub-probe module autoload and can wedge in D state). We run grub-mkconfig
+        # ourselves below after sync + udevadm settle, with visible stdout.
+        # --bootdir stages kernel/System.map/initramfs OUTSIDE /boot until checks pass.
+        local GENKERNEL_TARGET=all
+        if (( ! INITRAMFS_USED )); then GENKERNEL_TARGET=kernel; fi
+        local -a GENKERNEL_ARGS=(
+            --kernel-config="$WORK/config.in"
+            --kernel-localversion="$LV"
+            --bootdir="$WORK/boot"
+            --no-mrproper
+            --clean
+            --logfile="$LOG"
+            --makeopts="-j$(nproc)"
+            "${KERNEL_TC_ARGS[@]}"
+        )
+        if (( VERBOSE )); then
+            GENKERNEL_ARGS+=( --loglevel=5 )
+            genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" || die "genkernel failed, see $LOG"
+        else
+            GENKERNEL_ARGS+=( --loglevel=1 )
+            genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" >/dev/null \
+                || die "genkernel failed, see $LOG (tail -100 $LOG)"
+        fi
     else
-        GENKERNEL_ARGS+=( --loglevel=1 )
-        genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" >/dev/null \
-            || die "genkernel failed, see $LOG (tail -100 $LOG)"
+        step "direct kbuild (genkernel not installed)"
+        cp "$WORK/config.resolved" "$SRC/.config" || die "could not install resolved config"
+        make -C "$SRC" LLVM=1 LLVM_IAS=1 olddefconfig >>"$LOG" 2>&1 \
+            || die "olddefconfig failed, see $LOG"
+        unset INSTALL_MOD_STRIP
+        if (( VERBOSE )); then
+            make -C "$SRC" LLVM=1 LLVM_IAS=1 -j"$(nproc)" || die "kernel build failed"
+            make -C "$SRC" LLVM=1 LLVM_IAS=1 modules_install || die "modules_install failed"
+        else
+            make -C "$SRC" LLVM=1 LLVM_IAS=1 -j"$(nproc)" >>"$LOG" 2>&1 \
+                || die "kernel build failed, see $LOG"
+            make -C "$SRC" LLVM=1 LLVM_IAS=1 modules_install >>"$LOG" 2>&1 \
+                || die "modules_install failed, see $LOG"
+        fi
+        local BUILT_RELEASE
+        BUILT_RELEASE=$(make -C "$SRC" -s LLVM=1 LLVM_IAS=1 kernelrelease) \
+            || die "kernelrelease failed"
+        [[ "$BUILT_RELEASE" == "$KV" ]] \
+            || die "built kernelrelease '$BUILT_RELEASE' != predicted '$KV'; nothing installed to /boot"
+        cp "$SRC/arch/x86/boot/bzImage" "$WORK/boot/vmlinuz-$KV" \
+            || die "could not stage vmlinuz-$KV"
+        cp "$SRC/System.map" "$WORK/boot/System.map-$KV" \
+            || die "could not stage System.map-$KV"
     fi
     ok "kernel built (staged in $WORK/boot)"
 
