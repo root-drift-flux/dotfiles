@@ -1,0 +1,15 @@
+The generated flatpak-permission-dbus-generated.h is included by the
+flatpak-builtins-utils sources but was not listed as a dependency of
+libflatpak-app, causing a parallel build race.
+
+--- a/app/meson.build
++++ b/app/meson.build
+@@ -34,7 +34,7 @@
+ 
+ libflatpak_app = static_library(
+   'libflatpak-app',
+-  sources : sources + [parse_datetime[0]],
++  sources : sources + [parse_datetime[0], flatpak_permission_gdbus[1]],
+   dependencies : base_deps + [
+     appstream_dep,
+     json_glib_dep,
