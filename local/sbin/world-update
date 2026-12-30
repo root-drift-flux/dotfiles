@@ -1,0 +1,99 @@
+#!/bin/sh
+# world-update -- guarded Gentoo @world update.
+#   doas world-update             sync, then update
+#   doas world-update --no-sync   update against the tree already on disk
+set -eu
+
+SYNC=1
+case "${1:-}" in
+    "") ;;
+    --no-sync) SYNC=0 ;;
+    *) echo "usage: $0 [--no-sync]" >&2; exit 1 ;;
+esac
+
+die()  { echo "world-update: $*" >&2; exit 1; }
+step() { printf "\n== %s\n" "$1"; }
+OPTS="--update --deep --newuse --with-bdeps=y --backtrack=200"
+
+# Runs on every exit, including failures: warn while the installed GRUB is
+# newer than the copy on the EFI partition.
+grub_note() {
+    for d in /var/db/pkg/sys-boot/grub-[0-9]*; do
+        [ "$d" -nt /efi/EFI/gentoo/grubx64.efi ] || continue
+        echo
+        echo "GRUB is newer than the one on /efi. Before rebooting, run:"
+        echo "  doas grub-install --target=x86_64-efi --efi-directory=/efi --bootloader-id=gentoo"
+        echo "  doas grub-mkconfig -o /boot/grub/grub.cfg"
+    done
+}
+stamp=
+trap 'rm -f "$stamp"; grub_note' EXIT
+
+step "preflight"
+[ "$(id -u)" -eq 0 ] || die "run as root"
+mountpoint -q /efi || die "/efi is not mounted"
+free=$(df -Pk /var/tmp | awk "NR==2 {print \$4}")
+[ "$free" -ge 20971520 ] || die "less than 20 GiB free for /var/tmp"
+case " $(portageq envvar INSTALL_MASK) " in
+    *"*.a "*) die "INSTALL_MASK contains *.a, which strips libgcc.a and libm.a" ;;
+esac
+
+if [ "$SYNC" -eq 1 ]; then
+    step "sync"
+    emaint sync -a || die "sync failed"
+fi
+
+step "news"
+if [ "$(eselect news count new)" -gt 0 ]; then
+    eselect news read new
+    printf "Press Enter to continue, Ctrl-C to stop: "
+    read -r _
+else
+    echo "no unread news"
+fi
+
+step "portage"
+emerge --oneshot --update sys-apps/portage || die "portage update stopped"
+
+step "pretend"
+if ! out=$(EMERGE_DEFAULT_OPTS="" emerge --pretend --verbose $OPTS @world 2>&1); then
+    printf '%s\n' "$out"
+    die "pretend failed; nothing from @world was merged"
+fi
+printf '%s\n' "$out"
+case $out in
+    *"masked or don't exist"*) die "world packages are masked or missing; fix that first" ;;
+esac
+
+step "update"
+stamp=$(mktemp)
+if ! emerge --ask $OPTS @world; then
+    echo "Build logs from failed packages (if any):" >&2
+    find /var/tmp/portage -maxdepth 4 -name build.log -newer "$stamp" >&2
+    die "@world did not finish; fix this before going further"
+fi
+
+step "config files"
+dispatch-conf
+
+step "preserved libraries"
+emerge @preserved-rebuild || die "preserved-rebuild failed"
+
+step "depclean (preview only)"
+EMERGE_DEFAULT_OPTS="" emerge --pretend --depclean
+echo "Review the list, then run: doas emerge --ask --depclean"
+
+step "compiler"
+gcc-config -l
+echo "If a newer GCC is listed but not selected: doas gcc-config <number>, then"
+echo ". /etc/profile && doas emerge --oneshot dev-build/libtool   (before depclean)"
+
+step "kernel"
+ver=$(basename "$(readlink -f /usr/src/linux)")
+ver=${ver#linux-}
+if [ -d "/lib/modules/$ver-llvm" ]; then
+    echo "kernel $ver-llvm is already built"
+else
+    echo "new kernel source $ver: run doas build-llvm-kernel"
+    echo "Keep the current kernel until the new one has booted."
+fi
