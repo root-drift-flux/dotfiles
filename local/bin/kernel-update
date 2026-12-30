@@ -151,8 +151,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# NOTE on set -e: functions below are always called as plain statements (never inside
-# if/||/&&/$(...)), so -e stays active inside them. They report problems via die/fail.
+# NOTE on set -e: some helpers are called inside if conditions, where bash disables
+# -e, so helpers guard their own critical commands explicitly.
 
 # ---------------------------------------------------------------- config helpers
 
@@ -350,19 +350,96 @@ check_required() { # <resolved .config> <label>
 
 # ----------------------------------------------------------- post-build checks
 
+decode_initramfs_segment() { # image byte-offset decoder
+    local image=$1 offset=$2 decoder=$3
+    local -a cmd
+    case "$decoder" in
+        xz)   cmd=(xz -dc --) ;;
+        zstd) cmd=(zstd -dc --) ;;
+        gzip) cmd=(gzip -dc --) ;;
+        lz4)  cmd=(lz4 -dc --) ;;
+        cpio) cmd=(cat --) ;;
+        *) return 1 ;;
+    esac
+    if ((offset == 0)); then
+        "${cmd[@]}" "$image"
+    else
+        tail -c +$((offset + 1)) "$image" | "${cmd[@]}"
+    fi
+}
+
+first_nonzero_offset() { # image start-offset; prints absolute offset or nothing
+    local image=$1 start=$2 out
+    out=$( { od -An -v -tu1 -j "$start" "$image" 2>/dev/null | awk -v base="$start" '
+        { for (i = 1; i <= NF; i++) { if ($i != 0) { print base + count; exit } count++ } }
+    '; } || true )
+    printf '%s\n' "$out"
+}
+
 list_initramfs() { # <image> <outfile>  (listing goes to a file: no SIGPIPE games)
-    local ty
-    ty=$(file -b "$1")
-    {
+    local image=$1 outfile=$2 total_size offset=0 ty decoder trailer_matches
+    local trailer_count trailer_offset off rest expected expected_abs trailing seg_list next_abs
+    : >"$outfile" || return 1
+    total_size=$(stat -c %s "$image") || return 1
+    [[ "$total_size" =~ ^[0-9]+$ ]] || return 1
+
+    # Linux x86 can prepend an uncompressed early-microcode cpio archive to the
+    # main (usually compressed) initramfs. List every segment.
+    while ((offset < total_size)); do
+        if ((offset == 0)); then
+            ty=$(file -b "$image") || return 1
+        else
+            ty=$(file -b - < <(tail -c +$((offset + 1)) "$image")) || return 1
+        fi
         case "$ty" in
-            *XZ*)        xz -dc "$1" ;;
-            *Zstandard*) zstd -dc "$1" ;;
-            *gzip*)      gzip -dc "$1" ;;
-            *LZ4*)       lz4 -dc "$1" ;;
-            *cpio*)      cat "$1" ;;
-            *) die "initramfs $1: unrecognised format: $ty" ;;
+            *XZ*)        decoder=xz ;;
+            *Zstandard*) decoder=zstd ;;
+            *gzip*)      decoder=gzip ;;
+            *LZ4*)       decoder=lz4 ;;
+            *cpio*)      decoder=cpio ;;
+            *) return 1 ;;
         esac
-    } | cpio -it >"$2" 2>/dev/null
+        if ! trailer_matches=$(decode_initramfs_segment "$image" "$offset" "$decoder" \
+                | grep -aEob '07070[12][0-9a-fA-F]{104}TRAILER!!!'); then
+            return 1
+        fi
+        trailer_count=0
+        trailer_offset=
+        while IFS=: read -r off rest; do
+            [[ -n "$off" ]] || continue
+            if ((trailer_count == 0)); then trailer_offset=$off; fi
+            trailer_count=$((trailer_count + 1))
+        done < <(printf '%s\n' "$trailer_matches")
+        ((trailer_count > 0)) || return 1
+        expected=$(( ((trailer_offset + 124 + 3) / 4) * 4 ))
+
+        if [[ "$decoder" != cpio ]]; then
+            ((trailer_count == 1)) || return 1
+            trailing=$(decode_initramfs_segment "$image" "$offset" "$decoder" \
+                | tail -c +$((expected + 1)) | tr -d '\000' | wc -c) || return 1
+            trailing=${trailing//[[:space:]]/}
+            [[ "$trailing" =~ ^[0-9]+$ ]] || return 1
+            ((trailing == 0)) || return 1
+            seg_list=$(cpio -it 2>/dev/null < <(decode_initramfs_segment "$image" "$offset" "$decoder")) || return 1
+            expected_abs=$total_size
+        else
+            expected_abs=$((offset + expected))
+            ((expected_abs <= total_size)) || return 1
+            seg_list=$(cpio -it 2>/dev/null < <(tail -c +$((offset + 1)) "$image" | head -c "$expected")) || return 1
+            next_abs=$(first_nonzero_offset "$image" "$expected_abs")
+            if [[ -n "$next_abs" ]]; then
+                ((next_abs % 4 == 0)) || return 1
+                grep -qx 'early_cpio' <<<"$seg_list" || return 1
+                expected_abs=$next_abs
+            else
+                expected_abs=$total_size
+            fi
+        fi
+        [[ -n "$seg_list" ]] || return 1
+        printf '%s\n' "$seg_list" >>"$outfile" || return 1
+        offset=$expected_abs
+    done
+    return 0
 }
 
 # post_build_checks <kv> <vmlinuz> <System.map> <initramfs>
@@ -381,31 +458,57 @@ post_build_checks() {
     else fail "file(1) says '$ftxt' for $vm, expected version $kv"; fi
 
     [[ -s "$MODULES_ROOT/$kv/modules.dep" ]] || { fail "$MODULES_ROOT/$kv/modules.dep missing"; return 0; }
-    depmod -a "$kv" || fail "depmod -a $kv failed"
-    if [[ -s "$MODULES_ROOT/$kv/modules.dep.bin" ]]; then ok "modules installed, depmod ok"
-    else fail "$MODULES_ROOT/$kv/modules.dep.bin missing after depmod"; fi
+    if (( DRY )) && [[ "$kv" == "$(uname -r)" ]]; then
+        [[ -s "$MODULES_ROOT/$kv/modules.dep.bin" ]] || { fail "$MODULES_ROOT/$kv/modules.dep.bin missing"; return 0; }
+        ok "modules metadata present (dry-run: depmod skipped)"
+    else
+        depmod -a "$kv" || fail "depmod -a $kv failed"
+        if [[ -s "$MODULES_ROOT/$kv/modules.dep.bin" ]]; then ok "modules installed, depmod ok"
+        else fail "$MODULES_ROOT/$kv/modules.dep.bin missing after depmod"; fi
+    fi
 
     if (( INITRAMFS_USED )); then
-        if [[ "$kv" == "$(uname -r)" && ${#BOOT_MODS[@]} -eq 0 ]]; then
-            ok "initramfs: running fallback needs no initramfs modules (root drivers built-in)"
-        else
-            list_initramfs "$ird" "$WORK/initramfs.list"
-            if grep -q "^lib/modules/$kv/" "$WORK/initramfs.list"; then ok "initramfs holds modules for $kv"
-            else fail "initramfs $ird has no lib/modules/$kv/ (built for another version?)"; fi
-
-            local mod dep base mdeps
-            for mod in "${BOOT_MODS[@]}"; do
-                mdeps=$(modprobe -d "$SYSTEM_ROOT" -S "$kv" --show-depends "$mod") \
-                    || die "modprobe --show-depends $mod failed for $kv (module missing from $MODULES_ROOT/$kv?)"
-                while read -r dep; do
-                    base=$(basename "$dep"); base=${base%%.ko*}
-                    if grep -qE "/${base//_/[-_]}\.ko" "$WORK/initramfs.list"; then
-                        printf '    ok   initramfs has %s (needed by %s)\n' "$base" "$mod"
-                    else
-                        fail "initramfs lacks module '$base' (needed by $mod)"
-                    fi
-                done < <(awk '$1 == "insmod" {print $2}' <<<"$mdeps")
+        local -a check_boot_mods=("${BOOT_MODS[@]}")
+        local running_builtin_root=0 e
+        if [[ "$kv" == "$(uname -r)" && -f "$WORK/config.knowngood" ]]; then
+            check_boot_mods=()
+            running_builtin_root=1
+            for e in "${DET_SYMS[@]}"; do
+                if grep -q "^CONFIG_${e%%|*}=m" "$WORK/config.knowngood"; then
+                    running_builtin_root=0
+                    check_boot_mods+=("${e##*|}")
+                fi
             done
+        fi
+        if [[ "$kv" == "$(uname -r)" && "$running_builtin_root" == 1 ]]; then
+            if list_initramfs "$ird" "$WORK/initramfs.list"; then
+                ok "initramfs: running fallback needs no initramfs modules (root drivers built-in)"
+            else
+                fail "initramfs $ird: cannot list archive"
+            fi
+        else
+            if ! list_initramfs "$ird" "$WORK/initramfs.list"; then
+                fail "initramfs $ird: cannot list archive"
+            else
+                if grep -q "^lib/modules/$kv/" "$WORK/initramfs.list"; then ok "initramfs holds modules for $kv"
+                else fail "initramfs $ird has no lib/modules/$kv/ (built for another version?)"; fi
+
+                local mod dep base mdeps
+                for mod in "${check_boot_mods[@]}"; do
+                    if ! mdeps=$(modprobe -d "$SYSTEM_ROOT" -S "$kv" --show-depends "$mod"); then
+                        fail "modprobe --show-depends $mod failed for $kv (module missing from $MODULES_ROOT/$kv?)"
+                        continue
+                    fi
+                    while read -r dep; do
+                        base=$(basename "$dep"); base=${base%%.ko*}
+                        if grep -qE "/${base//_/[-_]}\.ko" "$WORK/initramfs.list"; then
+                            printf '    ok   initramfs has %s (needed by %s)\n' "$base" "$mod"
+                        else
+                            fail "initramfs lacks module '$base' (needed by $mod)"
+                        fi
+                    done < <(awk '$1 == "insmod" {print $2}' <<<"$mdeps")
+                done
+            fi
         fi
     fi
 }
@@ -791,7 +894,8 @@ main_build() {
     step "rebuild out-of-tree modules"
     if [[ ! -f "$SRC/Module.symvers" ]]; then
         step "Module.symvers missing, running modules_prepare"
-        ( cd "$SRC" && make modules_prepare ) >>"$LOG" 2>&1 || die "modules_prepare failed, see $LOG"
+        ( cd "$SRC" && make LLVM=1 LLVM_IAS=1 modules_prepare ) >>"$LOG" 2>&1 \
+            || die "modules_prepare failed, see $LOG"
     fi
     if (( VERBOSE )); then
         emerge @module-rebuild || die "@module-rebuild failed; nothing installed to /boot"
