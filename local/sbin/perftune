@@ -1,0 +1,588 @@
+#!/bin/sh
+# perftune — apply performance tuning to gentoo-dell, section by section.
+#
+#   doas perftune            interactive menu
+#   doas perftune --show     report current state, change nothing
+#   doas perftune --revert   undo what this script wrote
+#
+# Nothing here is applied blindly. Sections conflict with each other and a
+# couple can make the machine unbootable, so each is opt-in.
+#
+# What this does NOT do, on purpose:
+#   mitigations=off  — undoes Spectre/Meltdown protection on a machine that
+#                      browses the web. If you want it, add it by hand.
+#   isolcpus         — carving cores out of the scheduler conflicts with
+#                      sched_ext/cages, which is the thing that should own
+#                      CPU placement here.
+#   undervolting     — mostly locked on Lunar Lake; needs hardware-specific
+#                      testing, not a script.
+
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+
+SYSCTL=/etc/sysctl.d/99-perftune.conf
+UDEV=/etc/udev/rules.d/60-perftune.rules
+PROFILE=/etc/profile.d/perftune.sh
+MGLRU=/etc/tmpfiles.d/mglru.conf
+MARK="# written by perftune"
+BLOCK_BEGIN="# >>> perftune >>>"
+BLOCK_END="# <<< perftune <<<"
+
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; }
+skip() { printf '  \033[33m-\033[0m %s\n' "$1"; }
+head_() { printf '\n\033[1;34m== %s\033[0m\n' "$1"; }
+
+file_has_content() {
+    awk 'NF { found = 1 } END { exit(found ? 0 : 1) }' "$1"
+}
+
+block_layout() {
+    awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
+        $0 == b { bc++; if (ec > 0) bad = 1 }
+        $0 == e { ec++ }
+        END {
+            if (bc == 0 && ec == 0) print "none"
+            else if (bc == 1 && ec == 1 && !bad) print "managed"
+            else print "malformed"
+        }
+    ' "$1"
+}
+
+update_block() {
+    ub_target=$1
+    ub_kind=$2
+    ub_block=$3
+
+    if [ -L "$ub_target" ] || { [ -e "$ub_target" ] && [ ! -f "$ub_target" ]; }; then
+        echo "perftune: refusing to modify non-regular file: $ub_target" >&2
+        return 1
+    fi
+
+    ub_dir=$(dirname -- "$ub_target")
+    if [ ! -d "$ub_dir" ]; then
+        mkdir -p -- "$ub_dir" || {
+            echo "perftune: cannot create directory for $ub_target" >&2
+            return 1
+        }
+    fi
+    ub_tmp=$(mktemp "${ub_target}.perftune.XXXXXX") || {
+        echo "perftune: cannot create temporary file for $ub_target" >&2
+        return 1
+    }
+    ub_wrapped=$(printf '%s\n%s\n%s' "$BLOCK_BEGIN" "$ub_block" "$BLOCK_END")
+
+    if [ ! -e "$ub_target" ]; then
+        if printf '%s\n' "$ub_wrapped" > "$ub_tmp" &&
+           install -m 644 -- "$ub_tmp" "$ub_target"; then
+            rm -f -- "$ub_tmp"
+            return 0
+        fi
+        rm -f -- "$ub_tmp"
+        return 1
+    fi
+
+    ub_layout=$(block_layout "$ub_target") || {
+        rm -f -- "$ub_tmp"
+        return 1
+    }
+    case "$ub_layout" in
+        managed)
+            awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" -v blk="$ub_wrapped" '
+                BEGIN { n = split(blk, lines, "\n") }
+                $0 == b {
+                    for (i = 1; i <= n; i++) print lines[i]
+                    inblock = 1
+                    next
+                }
+                $0 == e { inblock = 0; next }
+                !inblock { print }
+            ' "$ub_target" > "$ub_tmp" || {
+                rm -f -- "$ub_tmp"
+                return 1
+            }
+            ;;
+        none)
+            if ! file_has_content "$ub_target"; then
+                printf '%s\n' "$ub_wrapped" > "$ub_tmp" || {
+                    rm -f -- "$ub_tmp"
+                    return 1
+                }
+            elif [ "$(sed -n '1p' "$ub_target")" = "$MARK" ]; then
+                awk -v mark="$MARK" -v kind="$ub_kind" -v blk="$ub_wrapped" '
+                    function legacy_managed(s) {
+                        if (kind == "sysctl")
+                            return s ~ /^(vm\.swappiness|vm\.vfs_cache_pressure|vm\.dirty_ratio|vm\.dirty_background_ratio|vm\.max_map_count|kernel\.nmi_watchdog|net\.core\.default_qdisc|net\.ipv4\.tcp_congestion_control)[[:space:]]*=/
+                        if (kind == "udev")
+                            return index(s, "ACTION==\"add|change\", KERNEL==\"nvme") == 1
+                        if (kind == "profile")
+                            return index(s, "# nothing here is exported to shells") == 1
+                        if (kind == "mglru")
+                            return index(s, "w /sys/kernel/mm/lru_gen/enabled ") == 1
+                        return 0
+                    }
+                    BEGIN { n = split(blk, lines, "\n"); inserted = 0 }
+                    {
+                        if ($0 == mark || legacy_managed($0)) {
+                            if (!inserted) {
+                                for (i = 1; i <= n; i++) print lines[i]
+                                inserted = 1
+                            }
+                            next
+                        }
+                        print
+                    }
+                    END {
+                        if (!inserted)
+                            for (i = 1; i <= n; i++) print lines[i]
+                    }
+                ' "$ub_target" > "$ub_tmp" || {
+                    rm -f -- "$ub_tmp"
+                    return 1
+                }
+            else
+                echo "perftune: refusing to overwrite unmanaged file: $ub_target" >&2
+                rm -f -- "$ub_tmp"
+                return 1
+            fi
+            ;;
+        *)
+            echo "perftune: refusing to modify $ub_target: malformed perftune markers" >&2
+            rm -f -- "$ub_tmp"
+            return 1
+            ;;
+    esac
+
+    if cat -- "$ub_tmp" > "$ub_target"; then
+        rm -f -- "$ub_tmp"
+        return 0
+    fi
+    rm -f -- "$ub_tmp"
+    return 1
+}
+
+remove_managed() {
+    rm_target=$1
+    rm_kind=$2
+
+    if [ ! -e "$rm_target" ] && [ ! -L "$rm_target" ]; then
+        return 2
+    fi
+    if [ -L "$rm_target" ] || [ ! -f "$rm_target" ]; then
+        echo "perftune: refusing to modify non-regular file: $rm_target" >&2
+        return 1
+    fi
+
+    rm_tmp=$(mktemp "${rm_target}.perftune.XXXXXX") || {
+        echo "perftune: cannot create temporary file for $rm_target" >&2
+        return 1
+    }
+    rm_layout=$(block_layout "$rm_target") || {
+        rm -f -- "$rm_tmp"
+        return 1
+    }
+    case "$rm_layout" in
+        managed)
+            awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '
+                $0 == b { skip = 1; next }
+                $0 == e { skip = 0; next }
+                !skip { print }
+            ' "$rm_target" > "$rm_tmp" || {
+                rm -f -- "$rm_tmp"
+                return 1
+            }
+            ;;
+        none)
+            if [ "$(sed -n '1p' "$rm_target")" = "$MARK" ]; then
+                awk -v mark="$MARK" -v kind="$rm_kind" '
+                    function legacy_managed(s) {
+                        if (kind == "sysctl")
+                            return s ~ /^(vm\.swappiness|vm\.vfs_cache_pressure|vm\.dirty_ratio|vm\.dirty_background_ratio|vm\.max_map_count|kernel\.nmi_watchdog|net\.core\.default_qdisc|net\.ipv4\.tcp_congestion_control)[[:space:]]*=/
+                        if (kind == "udev")
+                            return index(s, "ACTION==\"add|change\", KERNEL==\"nvme") == 1
+                        if (kind == "profile")
+                            return index(s, "# nothing here is exported to shells") == 1
+                        if (kind == "mglru")
+                            return index(s, "w /sys/kernel/mm/lru_gen/enabled ") == 1
+                        return 0
+                    }
+                    $0 == mark || legacy_managed($0) { next }
+                    { print }
+                ' "$rm_target" > "$rm_tmp" || {
+                    rm -f -- "$rm_tmp"
+                    return 1
+                }
+            else
+                rm -f -- "$rm_tmp"
+                return 3
+            fi
+            ;;
+        *)
+            echo "perftune: refusing to modify $rm_target: malformed perftune markers" >&2
+            rm -f -- "$rm_tmp"
+            return 1
+            ;;
+    esac
+
+    if file_has_content "$rm_tmp"; then
+        if cat -- "$rm_tmp" > "$rm_target"; then
+            rm -f -- "$rm_tmp"
+            return 0
+        fi
+        rm -f -- "$rm_tmp"
+        return 1
+    fi
+    rm -f -- "$rm_tmp" "$rm_target"
+    return 0
+}
+
+ask() {
+    printf '\n%s [y/N] ' "$1"
+    read -r a
+    case "$a" in y|Y) return 0 ;; *) return 1 ;; esac
+}
+
+########################################################################
+show() {
+    head_ "Power / thermal"
+    if [ -r /sys/firmware/acpi/platform_profile ]; then
+        echo "  platform_profile : $(cat /sys/firmware/acpi/platform_profile)"
+        echo "  choices          : $(cat /sys/firmware/acpi/platform_profile_choices 2>/dev/null)"
+    else
+        echo "  platform_profile : not exposed by firmware"
+    fi
+    echo "  governor         : $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo n/a)"
+    echo "  EPP              : $(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo n/a)"
+    echo "  turbo (0=on)     : $(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo n/a)"
+    echo "  pkg temp         : $(awk '{printf "%.0fC\n", $1/1000}' /sys/class/thermal/thermal_zone7/temp 2>/dev/null || echo n/a)"
+
+    head_ "Storage"
+    for d in /sys/block/nvme*; do
+        [ -e "$d" ] || continue
+        echo "  $(basename "$d") scheduler : $(cat "$d/queue/scheduler")"
+        echo "  $(basename "$d") wbt_lat    : $(cat "$d/queue/wbt_lat_usec" 2>/dev/null || echo n/a)"
+    done
+
+    head_ "Memory"
+    echo "  swappiness       : $(cat /proc/sys/vm/swappiness)"
+    echo "  vfs_cache_press  : $(cat /proc/sys/vm/vfs_cache_pressure)"
+    echo "  max_map_count    : $(cat /proc/sys/vm/max_map_count)"
+    echo "  THP              : $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || echo n/a)"
+    echo "  MGLRU            : $(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null || echo 'not built in')"
+    echo "  swap devices     :"
+    swapon --show 2>/dev/null | sed 's/^/    /' || echo "    none"
+
+    head_ "Network"
+    echo "  congestion ctrl  : $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+    echo "  available        : $(cat /proc/sys/net/ipv4/tcp_available_congestion_control)"
+    echo "  qdisc            : $(cat /proc/sys/net/core/default_qdisc)"
+
+    head_ "Graphics"
+    echo "  GuC              : $(dmesg 2>/dev/null | grep -i -m1 'guc' || echo 'nothing in dmesg')"
+    echo "  VAAPI            : $(vainfo 2>/dev/null | grep -m1 'Driver version' || echo 'vainfo failed')"
+
+    head_ "Scheduler"
+    echo "  sched_ext        : $(cat /sys/kernel/sched_ext/root/ops 2>/dev/null || echo 'none loaded')"
+    echo "  preempt          : $(zgrep -h '^CONFIG_PREEMPT' /proc/config.gz 2>/dev/null | tr '\n' ' ' || \
+                                  grep -h '^CONFIG_PREEMPT' /boot/config-$(uname -r) 2>/dev/null | tr '\n' ' ' || echo n/a)"
+    echo "  HZ               : $(grep -h '^CONFIG_HZ=' /boot/config-$(uname -r) 2>/dev/null || echo n/a)"
+
+    head_ "perftune state"
+    [ -f "$SYSCTL" ]  && ok "sysctl  $SYSCTL"  || skip "sysctl not written"
+    [ -f "$UDEV" ]    && ok "udev    $UDEV"    || skip "udev not written"
+    [ -f "$PROFILE" ] && ok "profile $PROFILE" || skip "profile not written"
+    echo
+}
+
+########################################################################
+sec_power() {
+    head_ "1. Power and thermal  (biggest real lever on a 17W part)"
+    cat <<'EOF'
+  Sets the ACPI platform profile to performance and pins the governor.
+  On a thermally-limited chip this controls SUSTAINED wattage, which
+  matters more than any other item in this script.
+  Cost: battery life. Only sensible while plugged in.
+EOF
+    ask "apply?" || { skip "skipped"; return; }
+
+    if ! update_block "$PROFILE" profile \
+        "# nothing here is exported to shells; this file exists so --revert can find it."; then
+        skip "not applied — $PROFILE was left unchanged"
+        return
+    fi
+
+    if [ -w /sys/firmware/acpi/platform_profile ]; then
+        echo performance > /sys/firmware/acpi/platform_profile && ok "platform_profile=performance"
+    else
+        skip "platform_profile not writable — set it in BIOS instead"
+    fi
+
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true
+    done
+    ok "governor=performance"
+
+    for e in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+        [ -w "$e" ] && echo performance > "$e" 2>/dev/null || true
+    done
+    ok "EPP=performance"
+
+    [ -w /sys/devices/system/cpu/intel_pstate/no_turbo ] && \
+        echo 0 > /sys/devices/system/cpu/intel_pstate/no_turbo && ok "turbo enabled"
+
+    ok "marker written (these settings reset on reboot; see TLP for persistence)"
+}
+
+########################################################################
+sec_io() {
+    head_ "2. Storage"
+    cat <<'EOF'
+  scheduler=none   NVMe is fast enough that kernel queueing adds latency.
+  wbt_lat=0        disables writeback throttling, which is tuned for spinning
+                   disks and costs latency on NVMe.
+  Persisted via udev so it survives reboot.
+EOF
+    ask "apply?" || { skip "skipped"; return; }
+
+    if ! update_block "$UDEV" udev \
+'ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/scheduler}="none"
+ACTION=="add|change", KERNEL=="nvme[0-9]n[0-9]", ATTR{queue/wbt_lat_usec}="0"'; then
+        skip "not applied — $UDEV was left unchanged"
+        return
+    fi
+
+    for d in /sys/block/nvme*; do
+        [ -e "$d" ] || continue
+        echo none > "$d/queue/scheduler" 2>/dev/null && ok "$(basename "$d") scheduler=none"
+        [ -w "$d/queue/wbt_lat_usec" ] && echo 0 > "$d/queue/wbt_lat_usec" && ok "$(basename "$d") wbt off"
+    done
+
+    udevadm control --reload 2>/dev/null || true
+    ok "persisted to $UDEV"
+}
+
+########################################################################
+sec_sysctl() {
+    head_ "3. Memory and network sysctls"
+    cat <<'EOF'
+  swappiness=100        correct WITH zram (compressed RAM swap is cheap).
+                        If you ever disable zram, lower this to 10.
+  vfs_cache_pressure=50 keeps dentry/inode cache longer.
+  dirty_ratio 10/5      smoother writeback on fast storage.
+  max_map_count=2097152 some games under Proton hit the default.
+  nmi_watchdog=0        small constant overhead removed.
+  bbr + fq              better TCP throughput on lossy links.
+EOF
+    ask "apply?" || { skip "skipped"; return; }
+
+    # swappiness depends on whether zram is actually in use
+    if swapon --show 2>/dev/null | grep -q zram; then
+        SWAPPINESS=100
+        ok "zram detected -> swappiness=100"
+    else
+        SWAPPINESS=10
+        skip "no zram -> swappiness=10"
+    fi
+
+    block="vm.swappiness = $SWAPPINESS
+vm.vfs_cache_pressure = 50
+vm.dirty_ratio = 10
+vm.dirty_background_ratio = 5
+vm.max_map_count = 2097152
+kernel.nmi_watchdog = 0"
+
+    # Check first that the file can be written or migrated, before touching
+    # any runtime sysctl values.
+    if ! update_block "$SYSCTL" sysctl "$block"; then
+        skip "not applied — $SYSCTL was left unchanged"
+        return
+    fi
+
+    # Only keep bbr/fq if this kernel accepts them; otherwise leave them out
+    # of the persistent block instead of leaving broken sysctls behind.
+    if sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1; then
+        block="$block
+net.core.default_qdisc = fq"
+        ok "default_qdisc=fq"
+    else
+        skip "fq qdisc not available in this kernel — line omitted"
+    fi
+
+    if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        skip "bbr not available in this kernel — line omitted"
+    elif sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1; then
+        block="$block
+net.ipv4.tcp_congestion_control = bbr"
+        ok "tcp_congestion_control=bbr"
+    else
+        skip "bbr rejected by kernel — line omitted"
+    fi
+
+    if ! update_block "$SYSCTL" sysctl "$block"; then
+        skip "could not update $SYSCTL"
+        return
+    fi
+
+    if sysctl -p "$SYSCTL" >/dev/null 2>&1; then
+        ok "applied and persisted to $SYSCTL"
+    else
+        skip "some sysctls failed to apply — run: sysctl -p $SYSCTL"
+    fi
+}
+
+########################################################################
+sec_mglru() {
+    head_ "4. Multi-gen LRU"
+    cat <<'EOF'
+  Newer page-reclaim algorithm. Measurably better behaviour under memory
+  pressure than the classic LRU. Needs CONFIG_LRU_GEN in the kernel.
+EOF
+    if [ ! -w /sys/kernel/mm/lru_gen/enabled ]; then
+        skip "not available — add CONFIG_LRU_GEN + CONFIG_LRU_GEN_ENABLED to the kernel"
+        return
+    fi
+    ask "apply?" || { skip "skipped"; return; }
+    if ! update_block "$MGLRU" mglru 'w /sys/kernel/mm/lru_gen/enabled - - - - y'; then
+        skip "not applied — $MGLRU was left unchanged"
+        return
+    fi
+    echo y > /sys/kernel/mm/lru_gen/enabled && ok "MGLRU enabled"
+}
+
+########################################################################
+sec_thp() {
+    head_ "5. Transparent hugepages"
+    cat <<'EOF'
+  madvise (default) : apps opt in. Safe.
+  always            : can help large heaps, can hurt latency-sensitive work.
+  Games and browsers are mixed on this. madvise is the defensible default.
+EOF
+    ask "set THP to 'always'? (No keeps madvise)" || { skip "left at madvise"; return; }
+    echo always > /sys/kernel/mm/transparent_hugepage/enabled && ok "THP=always"
+}
+
+########################################################################
+sec_mesa() {
+    head_ "6. Mesa / graphics environment"
+    cat <<'EOF'
+  mesa_glthread=true    threaded GL dispatch, helps some games
+  MESA_NO_ERROR=1       skips GL error checking — DO NOT enable while
+                        developing graphics code, it hides real bugs
+  vblank_mode=0         disables vsync: lower input latency, visible tearing
+
+  These go in your Hyprland env, not here, so they apply to your session.
+EOF
+    ask "print the lines to add to hyprland.lua?" || { skip "skipped"; return; }
+    cat <<'EOF'
+
+  hl.env("mesa_glthread", "true")
+  hl.env("MESA_NO_ERROR", "1")
+  -- vblank_mode=0 causes tearing; only worth it per-game via launch options:
+  --   vblank_mode=0 %command%
+EOF
+}
+
+########################################################################
+sec_kernel() {
+    head_ "7. Kernel config suggestions"
+    cat <<'EOF'
+  These require a rebuild — add to build-llvm-kernel's scripts/config line.
+
+    -e PREEMPT                  full preemption, better interactivity
+    -d HZ_300 -e HZ_1000        finer timer granularity
+    -e LRU_GEN -e LRU_GEN_ENABLED
+    -e IO_URING                 lower syscall overhead for I/O
+    -d BLK_WBT                  writeback throttling off at build time
+
+  NOT recommended here:
+    NO_HZ_FULL / isolcpus  — conflicts with sched_ext, which should own
+                             CPU placement on this machine (see: cages)
+    PREEMPT_RT             — realtime patches; overkill, and fights ThinLTO
+EOF
+    ask "append these to build-llvm-kernel?" || { skip "skipped"; return; }
+    S=/usr/local/sbin/build-llvm-kernel
+    [ -f "$S" ] || { skip "$S not found"; return; }
+    grep -q "$MARK\$" "$S" && { skip "already appended"; return; }
+    cp "$S" "$S.bak"
+    sed -i 's|^\(\./scripts/config -d LTO_NONE.*\)$|\1\n./scripts/config -e PREEMPT -d HZ_300 -e HZ_1000 -e LRU_GEN -e LRU_GEN_ENABLED -e IO_URING -d BLK_WBT '"$MARK"'|' "$S"
+    ok "appended (backup at $S.bak) — rebuild the kernel to take effect"
+}
+
+########################################################################
+sec_measure() {
+    head_ "8. Measurement tooling"
+    cat <<'EOF'
+  You cannot tell whether any of the above helped without measuring.
+  Installs: hyperfine (A/B commands), stress-ng (synthetic load),
+            bpftrace (you have BTF, so this works), perf.
+EOF
+    ask "emerge them?" || { skip "skipped"; return; }
+    emerge --ask=n dev-util/hyperfine app-benchmarks/stress-ng \
+                   dev-util/bpftrace dev-util/perf \
+        || skip "some not available — check names with: emerge -s"
+}
+
+########################################################################
+revert_file() {
+    rf_file=$1
+    rf_kind=$2
+    if remove_managed "$rf_file" "$rf_kind"; then
+        if [ -e "$rf_file" ]; then
+            ok "removed perftune block from $rf_file"
+        else
+            ok "removed $rf_file"
+        fi
+    else
+        rf_rc=$?
+        case "$rf_rc" in
+            2) ;;
+            3) skip "left unmanaged file untouched: $rf_file" ;;
+            *) skip "left $rf_file unchanged" ;;
+        esac
+    fi
+    return 0
+}
+
+revert() {
+    head_ "Reverting"
+    revert_file "$SYSCTL" sysctl
+    revert_file "$UDEV" udev
+    revert_file "$PROFILE" profile
+    revert_file "$MGLRU" mglru
+    S=/usr/local/sbin/build-llvm-kernel
+    if grep -q "$MARK\$" "$S" 2>/dev/null; then
+        sed -i "/$MARK\$/d" "$S" && ok "removed perftune line from $S"
+    fi
+    udevadm control --reload 2>/dev/null || true
+    echo
+    echo "Runtime values (governor, THP, scheduler) reset on reboot."
+}
+
+########################################################################
+case "${1:-menu}" in
+    --show)   show; exit 0 ;;
+    --revert) revert; exit 0 ;;
+    menu)     ;;
+    *) echo "usage: $0 [--show|--revert]" >&2; exit 1 ;;
+esac
+
+show
+echo
+echo "Each section below is independent. Answer n to skip."
+sec_power
+sec_io
+sec_sysctl
+sec_mglru
+sec_thp
+sec_mesa
+sec_kernel
+sec_measure
+
+head_ "Done"
+cat <<'EOF'
+  Re-run with --show to see the resulting state, --revert to undo.
+
+  Measure before believing any of it:
+    hyperfine 'your build command'
+    perf stat -a sleep 10
+EOF
