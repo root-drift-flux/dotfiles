@@ -14,7 +14,7 @@
 local mod     = "SUPER"
 local term    = "footclient"
 local menu    = "fuzzel"
-local browser = "flatpak run one.ablaze.floorp"
+local browser = "flatpak run io.github.ungoogled_software.ungoogled_chromium"
 local lock    = "swaylock -f -c 1e1e2e"
 local panel   = "eDP-1"
 
@@ -70,7 +70,7 @@ hl.on("hyprland.start", function()
     hl.exec_cmd("waybar")
     hl.exec_cmd("swaybg -i /home/wyatt/Pictures/background.png -m fill")
     hl.exec_cmd("wvkbd-mobintl --hidden -L 400 -H 500")
-    hl.exec_cmd("start-lisgd")	
+    hl.exec_cmd("start-lisgd")
 end)
 
 -----------------------
@@ -196,12 +196,15 @@ hl.bind(mod .. " + SHIFT + K", hl.dsp.exec_cmd("kb-toggle"))
 hl.bind(mod .. " + Return", hl.dsp.exec_cmd(term))
 hl.bind(mod .. " + D",      hl.dsp.exec_cmd(menu))
 hl.bind(mod .. " + B",      hl.dsp.exec_cmd(browser))
+hl.bind(mod .. " + Y",      hl.dsp.exec_cmd("foot yazi"))
 hl.bind(mod .. " + Q",      hl.dsp.window.close())
 hl.bind(mod .. " + Escape", hl.dsp.exec_cmd(lock))
 hl.bind(mod .. " + SHIFT + E", hl.dsp.exit())
 hl.bind(mod .. " + N",         hl.dsp.exec_cmd("makoctl dismiss"))
 hl.bind(mod .. " + SHIFT + N", hl.dsp.exec_cmd("makoctl dismiss --all"))
 hl.bind(mod .. " + SHIFT + V", hl.dsp.exec_cmd('clipman pick --tool=CUSTOM --tool-args="fuzzel --dmenu"'))
+hl.bind(mod .. " + SHIFT + Delete", hl.dsp.exec_cmd("powermenu"))
+hl.bind(mod .. " + SHIFT + R", hl.dsp.exec_cmd("rec-toggle"))
 
 -- focus: vim keys + arrows
 hl.bind(mod .. " + H",     hl.dsp.focus({ direction = "left"  }))
