@@ -1,0 +1,15 @@
+# Remove files that shall not be installed from this list.
+dell/ish/ish_lnlm_39ceeaf8_58.7727.0.bin
+i915/xe2lpd_dmc.bin
+intel/ish/ish_lnlm_39ceeaf8.bin
+intel/ibt-0190-0291-pci.ddc
+intel/iwlwifi/iwlwifi-bz-b0-fm-c0.pnvm
+intel/iwlwifi/iwlwifi-bz-b0-fm-c0-101.ucode
+intel/ibt-0190-0291-pci.sfi
+intel/ibt-0190-0291-iml.sfi
+intel/vpu/vpu_40xx_v1.bin
+iwlwifi-bz-b0-fm-c0-101.ucode
+iwlwifi-bz-b0-fm-c0.pnvm
+xe/lnl_huc.bin
+xe/lnl_guc_70.bin
+xe/lnl_gsc_1.bin
