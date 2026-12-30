@@ -565,24 +565,30 @@ check_fallback_artifacts() {
         fail "fallback: module metadata missing for $RUNNING_KV"; ok=0;
     }
     if ((INITRAMFS_REQUIRED)); then
-        if list_initramfs "$RUNNING_INITRAMFS" "$RUNNING_KV"; then
-            RUNNING_ARCHIVE_LIST=$ARCHIVE_LIST
-            if RUNNING_CONFIG=$($GZIP -dc "$PROC_CONFIG" 2>/dev/null); then
-                config_ok=1
-                for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
-                    value=$(config_value_text "$RUNNING_CONFIG" "$sym")
-                    if [[ "$value" != y && "$value" != m ]]; then
-                        fail "fallback: CONFIG_$sym=$value, need y or m in running config"; ok=0; config_ok=0
-                    fi
-                done
-                if ((config_ok)); then
-                    check_root_modules "$RUNNING_MODULES_DIR" "$RUNNING_ARCHIVE_LIST" "$RUNNING_KV" "$RUNNING_CONFIG" || ok=0
+        if RUNNING_CONFIG=$($GZIP -dc "$PROC_CONFIG" 2>/dev/null); then
+            config_ok=1
+            local root_mod=0
+            for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
+                value=$(config_value_text "$RUNNING_CONFIG" "$sym")
+                if [[ "$value" == m ]]; then root_mod=1; fi
+                if [[ "$value" != y && "$value" != m ]]; then
+                    fail "fallback: CONFIG_$sym=$value, need y or m in running config"; ok=0; config_ok=0
                 fi
-            else
-                fail "fallback: cannot read running config $PROC_CONFIG"; ok=0
+            done
+            if ((config_ok)); then
+                if ((root_mod)); then
+                    if list_initramfs "$RUNNING_INITRAMFS" "$RUNNING_KV"; then
+                        RUNNING_ARCHIVE_LIST=$ARCHIVE_LIST
+                        check_root_modules "$RUNNING_MODULES_DIR" "$RUNNING_ARCHIVE_LIST" "$RUNNING_KV" "$RUNNING_CONFIG" || ok=0
+                    else
+                        ok=0
+                    fi
+                else
+                    pass "fallback: running kernel has built-in root drivers; initramfs modules not required"
+                fi
             fi
         else
-            ok=0
+            fail "fallback: cannot read running config $PROC_CONFIG"; ok=0
         fi
     fi
     check_prune_plan || ok=0

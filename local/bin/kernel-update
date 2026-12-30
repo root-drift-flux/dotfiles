@@ -386,23 +386,27 @@ post_build_checks() {
     else fail "$MODULES_ROOT/$kv/modules.dep.bin missing after depmod"; fi
 
     if (( INITRAMFS_USED )); then
-        list_initramfs "$ird" "$WORK/initramfs.list"
-        if grep -q "^lib/modules/$kv/" "$WORK/initramfs.list"; then ok "initramfs holds modules for $kv"
-        else fail "initramfs $ird has no lib/modules/$kv/ (built for another version?)"; fi
+        if [[ "$kv" == "$(uname -r)" && ${#BOOT_MODS[@]} -eq 0 ]]; then
+            ok "initramfs: running fallback needs no initramfs modules (root drivers built-in)"
+        else
+            list_initramfs "$ird" "$WORK/initramfs.list"
+            if grep -q "^lib/modules/$kv/" "$WORK/initramfs.list"; then ok "initramfs holds modules for $kv"
+            else fail "initramfs $ird has no lib/modules/$kv/ (built for another version?)"; fi
 
-        local mod dep base mdeps
-        for mod in "${BOOT_MODS[@]}"; do
-            mdeps=$(modprobe -d "$SYSTEM_ROOT" -S "$kv" --show-depends "$mod") \
-                || die "modprobe --show-depends $mod failed for $kv (module missing from $MODULES_ROOT/$kv?)"
-            while read -r dep; do
-                base=$(basename "$dep"); base=${base%%.ko*}
-                if grep -qE "/${base//_/[-_]}\.ko" "$WORK/initramfs.list"; then
-                    printf '    ok   initramfs has %s (needed by %s)\n' "$base" "$mod"
-                else
-                    fail "initramfs lacks module '$base' (needed by $mod)"
-                fi
-            done < <(awk '$1 == "insmod" {print $2}' <<<"$mdeps")
-        done
+            local mod dep base mdeps
+            for mod in "${BOOT_MODS[@]}"; do
+                mdeps=$(modprobe -d "$SYSTEM_ROOT" -S "$kv" --show-depends "$mod") \
+                    || die "modprobe --show-depends $mod failed for $kv (module missing from $MODULES_ROOT/$kv?)"
+                while read -r dep; do
+                    base=$(basename "$dep"); base=${base%%.ko*}
+                    if grep -qE "/${base//_/[-_]}\.ko" "$WORK/initramfs.list"; then
+                        printf '    ok   initramfs has %s (needed by %s)\n' "$base" "$mod"
+                    else
+                        fail "initramfs lacks module '$base' (needed by $mod)"
+                    fi
+                done < <(awk '$1 == "insmod" {print $2}' <<<"$mdeps")
+            done
+        fi
     fi
 }
 
