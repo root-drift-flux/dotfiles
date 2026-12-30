@@ -15,7 +15,7 @@ if [[ $- != *i* ]] ; then
 fi
 
 
-export PATH="/home/wyatt/.local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 
 # ripgrep / fd as the interactive defaults
 alias grep='rg'
