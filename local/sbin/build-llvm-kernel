@@ -57,9 +57,12 @@ make LLVM=1 LLVM_IAS=1 olddefconfig
 ./scripts/config -e SCHED_CLASS_EXT -e DEBUG_INFO_BTF -e RANDSTRUCT_FULL
 # no initramfs: root must be mountable by the kernel alone
 ./scripts/config -e BLK_DEV_NVME -e NVME_CORE -e EXT4_FS
-# iwd's crypto requirements
+# iwd's crypto requirements (generic CRYPTO_DES provides DES3-EDE too)
 ./scripts/config -e CRYPTO_USER_API_SKCIPHER -e CRYPTO_ECB -e CRYPTO_CBC \
-                 -e CRYPTO_DES -e CRYPTO_DES3_EDE_X86_64
+                 -e CRYPTO_DES
+if grep -Rqs '^config CRYPTO_DES3_EDE_X86_64' arch/x86/crypto; then
+    ./scripts/config -e CRYPTO_DES3_EDE_X86_64
+fi
 # graphics
 ./scripts/config -m DRM_XE -e DRM_XE_DISPLAY
 
@@ -69,9 +72,15 @@ make LLVM=1 LLVM_IAS=1 olddefconfig
 fail=0
 for sym in LTO_CLANG_THIN MODULE_COMPRESS_ZSTD SCHED_CLASS_EXT DEBUG_INFO_BTF \
            RANDSTRUCT_FULL CRYPTO_USER_API_SKCIPHER CRYPTO_ECB CRYPTO_CBC \
-           CRYPTO_DES CRYPTO_DES3_EDE_X86_64 DRM_XE_DISPLAY; do
+           CRYPTO_DES DRM_XE_DISPLAY; do
     grep -q "^CONFIG_${sym}=y" .config || { echo "MISSING: CONFIG_${sym}" >&2; fail=1; }
 done
+if grep -Rqs '^config CRYPTO_DES3_EDE_X86_64' arch/x86/crypto; then
+    grep -q '^CONFIG_CRYPTO_DES3_EDE_X86_64=y' .config || {
+        echo "MISSING: CONFIG_CRYPTO_DES3_EDE_X86_64" >&2
+        fail=1
+    }
+fi
 # these MUST be built in, not modules — no initramfs to load them
 for sym in BLK_DEV_NVME NVME_CORE EXT4_FS; do
     grep -q "^CONFIG_${sym}=y" .config || {
