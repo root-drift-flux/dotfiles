@@ -1,0 +1,973 @@
+#!/bin/bash
+# Zen-sources updater with Clang ThinLTO. Quiet by default.
+#
+# Workflow:
+#   1. kernel-config                 (edit pinned /etc/kernels/config-current)
+#   2. sudo kernel-update --dry-run  (run every validation, install nothing)
+#   3. sudo kernel-update            (build, stage, validate, install, one-shot GRUB test boot)
+#   4. reboot -> boots the NEW kernel once; any failed boot / reset falls back
+#      to the kernel you were running when you built it
+#   5. sudo kernel-update --promote  (after a good boot: make it the default, prune)
+#      Not run by hand? The next real build auto-promotes a booted pending kernel once the
+#      saved default is 2+ releases behind it (AUTOPROMOTE_MIN_GAP).
+#
+# Options:
+#   -v, --verbose   full genkernel + kbuild output to the terminal
+#   -n, --dry-run   emerge/eselect/genkernel/install are skipped; config, boot-requirement,
+#                   space and GRUB checks run for real, and the post-build checker is run
+#                   against the RUNNING kernel as a self-test
+#       --promote   promote the kernel from the last build (see above)
+#   -h, --help      show this help
+#
+# Safety rules (enforced, not conventions):
+#   - every build gets a unique CONFIG_LOCALVERSION (-x86_64-bYYMMDDHHMM); nothing that
+#     exists in /boot or /lib/modules is ever overwritten
+#   - the running kernel (uname -r) is never removed or modified
+#   - genkernel installs into a staging dir; /boot is only touched after all checks pass
+#   - grub.cfg is replaced only after the new one verifies and holds entries for BOTH
+#     the new and the running kernel
+#   - --promote prunes only kernels this script built (-x86_64-bYYMMDDHHMM), keeping
+#     the promoted kernel + one fallback + the running kernel
+#
+# Log always written to /var/log/genkernel.log regardless of verbosity.
+
+set -euo pipefail
+
+PINNED_CONFIG=${KERNEL_UPDATE_PINNED_CONFIG:-/etc/kernels/config-current}
+REQUIRED_FILE=${KERNEL_UPDATE_REQUIRED_FILE:-/etc/kernels/required-symbols.conf}   # SYMBOL=val[|val], without CONFIG_
+DROP_ACK_FILE=${KERNEL_UPDATE_DROP_ACK_FILE:-/etc/kernels/config-drop-ack.conf}    # symbols allowed to disappear, one per line
+LOG=${KERNEL_UPDATE_LOG:-/var/log/genkernel.log}
+STATE_DIR=${KERNEL_UPDATE_STATE_DIR:-/var/lib/kernel-update}
+STATE_FILE=$STATE_DIR/state
+BOOT_DIR=${KERNEL_UPDATE_BOOT_DIR:-/boot}
+MODULES_ROOT=${KERNEL_UPDATE_MODULES_ROOT:-/lib/modules}
+SRC_ROOT=${KERNEL_UPDATE_SRC_ROOT:-/usr/src}
+WORK_ROOT=${KERNEL_UPDATE_WORK_ROOT:-/var/tmp}
+SYSFS_ROOT=${KERNEL_UPDATE_SYSFS_ROOT:-/sys}
+SYSTEM_ROOT=${KERNEL_UPDATE_SYSTEM_ROOT:-/}
+PROC_CONFIG=${KERNEL_UPDATE_PROC_CONFIG:-/proc/config.gz}
+ROOT_TARGET=${KERNEL_UPDATE_ROOT_TARGET:-/}
+GRUB_CFG=${KERNEL_UPDATE_GRUB_CFG:-$BOOT_DIR/grub/grub.cfg}
+GRUB_DEFAULTS_FILE=${KERNEL_UPDATE_GRUB_DEFAULTS_FILE:-/etc/default/grub}
+GRUB_ENV=${KERNEL_UPDATE_GRUB_ENV:-$BOOT_DIR/grub/grubenv}
+PREFLIGHT=${KERNEL_UPDATE_PREFLIGHT:-/usr/local/bin/kernel-preflight}
+PRUNE_PLAN=${KERNEL_UPDATE_PRUNE_PLAN:-}
+INITRAMFS_MODE=${KERNEL_UPDATE_INITRAMFS_MODE:-auto}
+ALLOW_NONROOT=${KERNEL_UPDATE_ALLOW_NONROOT:-0}
+MANAGED_RE='^[0-9]+\.[0-9]+\.[0-9]+-(zen[0-9]+|gentoo)-x86_64-b[0-9]{10}$'
+MIN_FREE_BOOT_MIB=512
+AUTOPROMOTE_MIN_GAP=2   # auto-promote a booted pending kernel once the saved default is this many releases behind
+MIN_FREE_ROOT_GIB=8
+
+# Source package differs between zen-sources (desktop) and gentoo-sources (laptop).
+if [[ -z ${KERNEL_UPDATE_SOURCE_PKG:-} ]]; then
+    if compgen -G '/var/db/pkg/sys-kernel/zen-sources-*' >/dev/null; then
+        SOURCE_PKG=sys-kernel/zen-sources
+        SOURCE_TREE_RE='^linux-.*-zen$'
+    else
+        SOURCE_PKG=sys-kernel/gentoo-sources
+        SOURCE_TREE_RE='^linux-.*-gentoo$'
+    fi
+else
+    SOURCE_PKG=$KERNEL_UPDATE_SOURCE_PKG
+    case "$SOURCE_PKG" in
+        *zen-sources*) SOURCE_TREE_RE='^linux-.*-zen$' ;;
+        *)             SOURCE_TREE_RE='^linux-.*-gentoo$' ;;
+    esac
+fi
+
+if command -v doas >/dev/null 2>&1; then ROOT_HINT=doas; else ROOT_HINT=sudo; fi
+
+VERBOSE=0
+DRY=0
+MODE=build
+for arg in "$@"; do
+    case "$arg" in
+        -v|--verbose) VERBOSE=1 ;;
+        -n|--dry-run) DRY=1 ;;
+        --promote)    MODE=promote ;;
+        -h|--help)    sed -n -e '1d' -e '/^#/!q' -e 's/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "unknown option: $arg (see --help)" >&2; exit 2 ;;
+    esac
+done
+
+step() { printf '\033[1;36m>>> %s\033[0m\n' "$*"; }
+ok()   { printf '\033[1;32m    %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m    WARN: %s\033[0m\n' "$*" >&2; }
+die()  { printf '\033[1;31m!!! %s\033[0m\n' "$*" >&2; exit 1; }
+
+# fail: abort immediately in a real run; in --dry-run record and keep going so the
+# user sees every problem at once. Callers must be safe to continue after fail().
+FAILS=0
+fail() {
+    printf '\033[1;31m!!! %s\033[0m\n' "$*" >&2
+    FAILS=$((FAILS + 1))
+    (( DRY )) || exit 1
+}
+
+WORK=
+BOOT_INSTALL_STARTED=0
+BOOT_GATE2_PASSED=0
+BOOT_NEW_KV=
+BOOT_RUNNING_KV=
+BOOT_RENAME_TMP=
+BOOT_RENAME_FINAL=
+BOOT_CLEANUP_PATHS=()
+
+cleanup_boot_files() {
+    (( BOOT_INSTALL_STARTED && ! BOOT_GATE2_PASSED )) || return 0
+    if [[ -n "$BOOT_RENAME_TMP" && -n "$BOOT_RENAME_FINAL" && ! -e "$BOOT_RENAME_TMP" ]]; then
+        BOOT_CLEANUP_PATHS+=("$BOOT_RENAME_FINAL")
+    fi
+    if [[ -z "$BOOT_NEW_KV" || "$BOOT_NEW_KV" == "$BOOT_RUNNING_KV" ]]; then
+        printf '    unsafe boot cleanup identity; refusing all deletion\n' >&2
+        return 0
+    fi
+    local p
+    for p in "${BOOT_CLEANUP_PATHS[@]}"; do
+        case "$p" in
+            "$BOOT_DIR"/vmlinuz-"$BOOT_NEW_KV"|"$BOOT_DIR"/System.map-"$BOOT_NEW_KV"|"$BOOT_DIR"/initramfs-"$BOOT_NEW_KV".img|\
+            "$BOOT_DIR"/.vmlinuz-"$BOOT_NEW_KV".tmp|"$BOOT_DIR"/.System.map-"$BOOT_NEW_KV".tmp|"$BOOT_DIR"/.initramfs-"$BOOT_NEW_KV".img.tmp)
+                rm -f -- "$p" || printf '    cleanup failed: %s\n' "$p" >&2
+                ;;
+            *) printf '    refusing unrecognised cleanup path: %s\n' "$p" >&2 ;;
+        esac
+    done
+}
+
+cleanup() {
+    local rc=$?
+    trap '' INT TERM
+    cleanup_boot_files
+    if [[ -n "$WORK" && -d "$WORK" ]]; then
+        if (( rc == 0 )); then
+            rm -rf "$WORK"
+        else
+            echo "    work dir kept for inspection: $WORK" >&2
+        fi
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# NOTE on set -e: functions below are always called as plain statements (never inside
+# if/||/&&/$(...)), so -e stays active inside them. They report problems via die/fail.
+
+# ---------------------------------------------------------------- config helpers
+
+# "SYM<TAB>value" for every symbol in a .config, unset => n. Sorted for join(1).
+config_tsv() {
+    sed -n -E 's/^CONFIG_([A-Za-z0-9_]+)=(.*)$/\1\t\2/p;
+              s/^# CONFIG_([A-Za-z0-9_]+) is not set$/\1\tn/p' "$1" \
+        | LC_ALL=C sort -t$'\t' -k1,1
+}
+
+# Run the tree's own olddefconfig on a copy: resolve_config <tree> <in> <out>
+resolve_config() {
+    cp "$2" "$3"
+    make -C "$1" LLVM=1 LLVM_IAS=1 KCONFIG_CONFIG="$3" olddefconfig \
+        >"$WORK/olddefconfig.log" 2>&1 \
+        || { tail -20 "$WORK/olddefconfig.log" >&2; die "olddefconfig failed (log: $WORK/olddefconfig.log)"; }
+}
+
+# Compare <old.tsv> -> <new.tsv>; categories on stdout (tab separated):
+#   DEMOTED  enabled before, now n            (dependency no longer met)
+#   DROPPED  enabled before, absent now, but still defined in Kconfig
+#   REMOVED  enabled or not, absent now, no longer defined in Kconfig (upstream removal)
+#   CHANGED  any other difference (y->m, value changes)
+diff_tsv() {
+    LC_ALL=C join -t$'\t' -a1 -e '<GONE>' -o 0,1.2,2.2 "$1" "$2" \
+        | awk -F'\t' -v kc="$3" '
+            BEGIN { while ((getline s < kc) > 0) defined[s] = 1 }
+            $2 == $3 { next }
+            $3 == "<GONE>" { print ((defined[$1] && $2 != "n") ? "DROPPED" : "REMOVED") "\t" $1 "\t" $2 "\t" $3; next }
+            $2 != "n" && $3 == "n" { print "DEMOTED\t" $1 "\t" $2 "\t" $3; next }
+            { print "CHANGED\t" $1 "\t" $2 "\t" $3 }'
+}
+
+load_values() { # load_values <tsv> -> fills assoc array VAL
+    VAL=()
+    local k v
+    while IFS=$'\t' read -r k v; do VAL[$k]=$v; done <"$1"
+}
+
+# Pinned input -> resolved. Prints every change; dies on dropped explicit symbols.
+check_config_diff() { # <tree> <pinned-with-pins> <resolved> <known-good>
+    local tree=$1 pin=$2 res=$3 kg=$4
+    step "config diff: pinned -> resolved by olddefconfig ($(basename "$tree"))"
+    config_tsv "$pin" >"$WORK/pin.tsv"
+    config_tsv "$res" >"$WORK/res.tsv"
+    grep -rhoE '^[[:space:]]*(menu)?config[[:space:]]+[A-Za-z0-9_]+' --include='Kconfig*' "$tree" \
+        | awk '{print $2}' | LC_ALL=C sort -u >"$WORK/kconfig.syms"
+
+    diff_tsv "$WORK/pin.tsv" "$WORK/res.tsv" "$WORK/kconfig.syms" >"$WORK/diff-pinned.txt"
+    printf '    %s\n' "category  symbol  pinned -> resolved"
+    awk -F'\t' '{printf "    %-8s %-40s %s -> %s\n", $1, $2, $3, $4}' "$WORK/diff-pinned.txt"
+
+    local ack=""
+    if [[ -f "$DROP_ACK_FILE" ]]; then ack=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$DROP_ACK_FILE" | grep -v '^$' || true); fi
+    local cat sym a b
+    while IFS=$'\t' read -r cat sym a b; do
+        [[ "$cat" == DEMOTED || "$cat" == DROPPED ]] || continue
+        if grep -qxF "$sym" <<<"$ack"; then
+            warn "$sym ($a -> $b) dropped, acknowledged in $DROP_ACK_FILE"
+        else
+            fail "symbol you set was dropped: CONFIG_$sym $a -> $b ($cat: dependency not met). Fix the config, or acknowledge in $DROP_ACK_FILE"
+        fi
+    done <"$WORK/diff-pinned.txt"
+
+    step "config diff: known-good (running kernel, /proc/config.gz) -> resolved"
+    config_tsv "$kg" >"$WORK/kg.tsv"
+    diff_tsv "$WORK/kg.tsv" "$WORK/res.tsv" "$WORK/kconfig.syms" >"$WORK/diff-known-good.txt"
+    awk -F'\t' '{printf "    %-8s %-40s %s -> %s\n", $1, $2, $3, $4}' "$WORK/diff-known-good.txt"
+    ok "$(wc -l <"$WORK/diff-pinned.txt") pinned->resolved, $(wc -l <"$WORK/diff-known-good.txt") known-good->resolved changed/removed (new symbols not listed)"
+}
+
+# ----------------------------------------------- required symbols + boot detection
+
+declare -A VAL=()
+BOOT_MODS=()          # modules that must be in the initramfs when the symbol is =m
+INITRAMFS_USED=0
+
+assert_sym() { # <SYM> <allowed values, | separated> <reason>
+    local have=${VAL[$1]:-<absent>}
+    if [[ "|$2|" == *"|$have|"* ]]; then
+        printf '    ok   %-26s = %-8s (%s)\n' "CONFIG_$1" "$have" "$3"
+    else
+        fail "CONFIG_$1 is '$have', need one of '$2' ($3)"
+    fi
+}
+
+# Detect root fs / storage stack / initramfs use from the RUNNING system. No guessing:
+# anything unrecognised is a failure, not an assumption.
+detect_boot_stack() {
+    local src fstype
+    src=$(findmnt -nvo SOURCE "$ROOT_TARGET") || die "findmnt could not determine the root device"
+    fstype=$(findmnt -nvo FSTYPE "$ROOT_TARGET") || die "findmnt could not determine the root fs type"
+    step "detected boot stack: root=$src ($fstype)"
+
+    DET_SYMS=()   # "SYM|module"
+    case "$fstype" in
+        ext2|ext3|ext4) DET_SYMS+=("EXT4_FS|ext4") ;;
+        btrfs)          DET_SYMS+=("BTRFS_FS|btrfs") ;;
+        xfs)            DET_SYMS+=("XFS_FS|xfs") ;;
+        f2fs)           DET_SYMS+=("F2FS_FS|f2fs") ;;
+        *) fail "root fs '$fstype' has no symbol mapping in detect_boot_stack(); add one" ;;
+    esac
+
+    local name type stack
+    stack=$(lsblk -nrso NAME,TYPE "$src") || die "lsblk failed for root device '$src'"
+    [[ -n "$stack" ]] || die "lsblk reported nothing for root device '$src'"
+    while read -r name type; do
+        case "$type" in
+            part|disk) ;;
+            crypt) DET_SYMS+=("DM_CRYPT|dm_crypt" "BLK_DEV_DM|dm_mod") ;;
+            lvm)   DET_SYMS+=("BLK_DEV_DM|dm_mod") ;;
+            *) fail "block layer type '$type' ($name) has no mapping in detect_boot_stack(); add one" ;;
+        esac
+        [[ "$type" == disk ]] || continue
+        local p drv
+        p=$(readlink -f "$SYSFS_ROOT/class/block/$name")
+        while [[ "$p" != / && "$p" != /sys ]]; do
+            if [[ -L "$p/driver" ]]; then
+                drv=$(basename "$(readlink -f "$p/driver")")
+                case "$drv" in
+                    nvme)        DET_SYMS+=("BLK_DEV_NVME|nvme" "NVME_CORE|nvme_core") ;;
+                    ahci)        DET_SYMS+=("SATA_AHCI|ahci") ;;
+                    sd)          DET_SYMS+=("BLK_DEV_SD|sd_mod") ;;
+                    virtio_blk)  DET_SYMS+=("VIRTIO_BLK|virtio_blk") ;;
+                    usb-storage) DET_SYMS+=("USB_STORAGE|usb_storage") ;;
+                    uas)         DET_SYMS+=("USB_UAS|uas") ;;
+                    pcieport)    ;;   # PCIe bridge, always built in
+                    *) fail "driver '$drv' in the ancestry of $name has no mapping in detect_boot_stack(); add one" ;;
+                esac
+            fi
+            p=$(dirname "$p")
+        done
+    done <<<"$stack"
+
+    # Was an initramfs used for THIS boot? dmesg proves it; otherwise infer from the
+    # running config having the root driver as a module (cannot boot without one).
+    case "$INITRAMFS_MODE" in
+        required)
+            INITRAMFS_USED=1; ok "initramfs: forced by KERNEL_UPDATE_INITRAMFS_MODE=required"
+            return 0
+            ;;
+        none)
+            INITRAMFS_USED=0; ok "initramfs: disabled by KERNEL_UPDATE_INITRAMFS_MODE=none"
+            return 0
+            ;;
+    esac
+    dmesg >"$WORK/dmesg.txt" 2>/dev/null || true
+    if grep -q 'Freeing initrd memory' "$WORK/dmesg.txt"; then
+        INITRAMFS_USED=1; ok "initramfs: in use (kernel unpacked an initrd at boot)"
+    else
+        local running_cfg_m=0 e
+        for e in "${DET_SYMS[@]}"; do
+            if grep -q "^CONFIG_${e%%|*}=m" "$WORK/config.knowngood"; then running_cfg_m=1; fi
+        done
+        if (( running_cfg_m )); then
+            INITRAMFS_USED=1; ok "initramfs: in use (running kernel has the root driver as =m)"
+        else
+            INITRAMFS_USED=0; ok "initramfs: NOT in use -> root/storage drivers must be =y"
+        fi
+    fi
+}
+
+check_required() { # <resolved .config> <label>
+    step "required symbols ($2)"
+    config_tsv "$1" >"$WORK/req.tsv"
+    load_values "$WORK/req.tsv"
+
+    local line sym allowed
+    if [[ -f "$REQUIRED_FILE" ]]; then
+        while IFS= read -r line; do
+            line=${line%%#*}; line=${line//[[:space:]]/}
+            [[ -n "$line" ]] || continue
+            sym=${line%%=*}; allowed=${line#*=}
+            assert_sym "$sym" "$allowed" "$REQUIRED_FILE"
+        done <"$REQUIRED_FILE"
+    else
+        warn "$REQUIRED_FILE missing; checking built-in minimum symbols"
+        for line in LTO_CLANG_THIN=y MODULES=y DEVTMPFS=y; do
+            sym=${line%%=*}; allowed=${line#*=}
+            assert_sym "$sym" "$allowed" "built-in minimum"
+        done
+        if (( INITRAMFS_USED )); then
+            assert_sym BLK_DEV_INITRD y "built-in minimum (initramfs)"
+        fi
+    fi
+
+    local e allow
+    BOOT_MODS=()
+    if (( INITRAMFS_USED )); then allow='y|m'; else allow='y'; fi
+    for e in "${DET_SYMS[@]}"; do
+        assert_sym "${e%%|*}" "$allow" "detected boot stack"
+        if [[ "${VAL[${e%%|*}]:-}" == m ]]; then BOOT_MODS+=("${e##*|}"); fi
+    done
+}
+
+# ----------------------------------------------------------- post-build checks
+
+list_initramfs() { # <image> <outfile>  (listing goes to a file: no SIGPIPE games)
+    local ty
+    ty=$(file -b "$1")
+    {
+        case "$ty" in
+            *XZ*)        xz -dc "$1" ;;
+            *Zstandard*) zstd -dc "$1" ;;
+            *gzip*)      gzip -dc "$1" ;;
+            *LZ4*)       lz4 -dc "$1" ;;
+            *cpio*)      cat "$1" ;;
+            *) die "initramfs $1: unrecognised format: $ty" ;;
+        esac
+    } | cpio -it >"$2" 2>/dev/null
+}
+
+# post_build_checks <kv> <vmlinuz> <System.map> <initramfs>
+post_build_checks() {
+    local kv=$1 vm=$2 sm=$3 ird=${4:-}
+    step "post-build checks for $kv"
+
+    [[ -s "$vm" ]] || { fail "bzImage missing or empty: $vm"; return 0; }
+    [[ -s "$sm" ]] || fail "System.map missing or empty: $sm"
+    if (( INITRAMFS_USED )); then
+        [[ -s "$ird" ]] || { fail "initramfs missing or empty: $ird"; return 0; }
+    fi
+    local ftxt
+    ftxt=$(file -b "$vm")
+    if [[ "$ftxt" == *"bzImage, version $kv "* ]]; then ok "bzImage version string = $kv"
+    else fail "file(1) says '$ftxt' for $vm, expected version $kv"; fi
+
+    [[ -s "$MODULES_ROOT/$kv/modules.dep" ]] || { fail "$MODULES_ROOT/$kv/modules.dep missing"; return 0; }
+    depmod -a "$kv" || fail "depmod -a $kv failed"
+    if [[ -s "$MODULES_ROOT/$kv/modules.dep.bin" ]]; then ok "modules installed, depmod ok"
+    else fail "$MODULES_ROOT/$kv/modules.dep.bin missing after depmod"; fi
+
+    if (( INITRAMFS_USED )); then
+        list_initramfs "$ird" "$WORK/initramfs.list"
+        if grep -q "^lib/modules/$kv/" "$WORK/initramfs.list"; then ok "initramfs holds modules for $kv"
+        else fail "initramfs $ird has no lib/modules/$kv/ (built for another version?)"; fi
+
+        local mod dep base mdeps
+        for mod in "${BOOT_MODS[@]}"; do
+            mdeps=$(modprobe -d "$SYSTEM_ROOT" -S "$kv" --show-depends "$mod") \
+                || die "modprobe --show-depends $mod failed for $kv (module missing from $MODULES_ROOT/$kv?)"
+            while read -r dep; do
+                base=$(basename "$dep"); base=${base%%.ko*}
+                if grep -qE "/${base//_/[-_]}\.ko" "$WORK/initramfs.list"; then
+                    printf '    ok   initramfs has %s (needed by %s)\n' "$base" "$mod"
+                else
+                    fail "initramfs lacks module '$base' (needed by $mod)"
+                fi
+            done < <(awk '$1 == "insmod" {print $2}' <<<"$mdeps")
+        done
+    fi
+}
+
+check_space() { # <what> <path> <min MiB>
+    local avail
+    avail=$(df -P -B1048576 "$2" | awk 'NR==2 {print $4}')
+    if (( avail >= $3 )); then ok "$1: ${avail} MiB free on $(findmnt -T "$2" -no TARGET)"
+    else fail "$1: only ${avail} MiB free on $(findmnt -T "$2" -no TARGET), need ${3} MiB"; fi
+}
+
+check_boot_writable() {
+    local opts
+    opts=$(findmnt -T "$BOOT_DIR" -no OPTIONS)
+    if [[ ",$opts," == *",ro,"* ]]; then fail "$BOOT_DIR is mounted read-only ($(findmnt -T "$BOOT_DIR" -no TARGET))"
+    else ok "$BOOT_DIR is writable (on $(findmnt -T "$BOOT_DIR" -no TARGET), not a separate mount is fine)"; fi
+}
+
+# ------------------------------------------------------------------------ GRUB
+
+# grub-reboot is one-shot only if GRUB can write grubenv back (clears next_entry).
+# It can't on btrfs/zfs, nor when /boot sits on lvm/raid/crypt, so refuse up front.
+check_grub_env_writable() {
+    local src fstype stack types t bad=0
+    src=$(findmnt -nvo SOURCE -T "$BOOT_DIR") || die "findmnt could not determine the device under $BOOT_DIR"
+    fstype=$(findmnt -nvo FSTYPE -T "$BOOT_DIR") || die "findmnt could not determine the fs type under $BOOT_DIR"
+    case "$fstype" in
+        btrfs|zfs) fail "/boot is on $fstype ($src): GRUB cannot clear next_entry there, grub-reboot would not be one-shot"; bad=1 ;;
+    esac
+    if [[ "$src" != /dev/* ]]; then
+        fail "/boot source '$src' is not a plain block device: cannot verify the GRUB-writable requirement"; bad=1
+    else
+        stack=$(lsblk -nrso NAME,TYPE "$src") || die "lsblk failed for /boot device '$src'"
+        types=$(awk '{printf "%s%s", sep, $2; sep=" -> "}' <<<"$stack")
+        while read -r _ t; do
+            case "$t" in
+                lvm|crypt|raid*|dmraid|mpath) fail "/boot block stack includes '$t' ($types): GRUB cannot clear next_entry there, grub-reboot would not be one-shot"; bad=1 ;;
+            esac
+        done <<<"$stack"
+    fi
+    if (( bad == 0 )); then ok "GRUB can write grubenv: /boot is on $fstype, $src (stack: $types)"; fi
+}
+
+check_grub_default_saved() {
+    local v
+    v=$(grep -E '^[[:space:]]*GRUB_DEFAULT=' "$GRUB_DEFAULTS_FILE" | tail -1 || true)
+    v=${v#*=}; v=${v//[\"\' ]/}
+    if [[ "$v" == saved ]]; then ok "GRUB_DEFAULT=saved"
+    else fail "$GRUB_DEFAULTS_FILE needs GRUB_DEFAULT=saved (found '${v:-unset}'): required for grub-reboot / grub-set-default"; fi
+    [[ -f "$GRUB_ENV" ]] || fail "$GRUB_ENV missing (grub-editenv create)"
+}
+
+gen_grub_cfg() { # <out>   visible output; this is the step that can hang on a helper
+    sync
+    udevadm settle --timeout=30 || warn "udevadm settle timed out, continuing"
+    timeout 300 grub-mkconfig -o "$1" || die "grub-mkconfig failed or timed out (nothing was installed to $GRUB_CFG)"
+    grub-script-check "$1" || die "grub-script-check rejected the generated config: $1"
+}
+
+make_grub_backup() {
+    local stamp base candidate n=0
+    stamp=$(date +%Y%m%d%H%M%S)
+    base=$GRUB_CFG.bak-$stamp
+    candidate=$base
+    while [[ -e "$candidate" ]]; do
+        n=$((n + 1))
+        candidate=$base.$n
+    done
+    cp -a -n -- "$GRUB_CFG" "$candidate" || die "could not back up $GRUB_CFG to $candidate"
+    cmp -s -- "$GRUB_CFG" "$candidate" || die "GRUB backup verification failed: $candidate"
+    GRUB_BACKUP=$candidate
+}
+
+# Emits "version<TAB>menu id path" for every non-recovery kernel entry, using
+# 'submenu-id>entry-id' (valid for every kernel, including the newest).
+grub_entries() { # <grub.cfg>
+    awk '
+        function idof(s,   a) { if (match(s, /\$menuentry_id_option '\''[^'\'']+'\''/)) { split(substr(s, RSTART, RLENGTH), a, "'\''"); return a[2] } return "" }
+        /^submenu /                    { subid = idof($0); next }
+        /^[[:space:]]*menuentry /      { id = idof($0); insub = ($0 ~ /^[[:space:]]/); next }
+        /^[[:space:]]*linux[[:space:]]/ {
+            if (id ~ /^gnulinux-.+-advanced-/ && match($0, /vmlinuz-[^ \t]+/)) {
+                ver = substr($0, RSTART + 8, RLENGTH - 8)
+                if (!(ver in seen)) { seen[ver] = 1; print ver "\t" (insub && subid != "" ? subid ">" id : id) }
+            }
+        }' "$1"
+}
+
+grub_id_for() { # <entries-file> <version> -> sets GRUB_ID
+    GRUB_ID=$(awk -F'\t' -v v="$2" '$1 == v {print $2; exit}' "$1")
+}
+
+grub_has_initrd() { # <grub.cfg> <version>
+    grep -qE "initrd[[:space:]].*initramfs-${2//./\\.}\.img" "$1"
+}
+
+# ------------------------------------------------------------------ build mode
+
+have_nvidia() {
+    [[ -d /proc/driver/nvidia ]] && return 0
+    command -v lspci >/dev/null 2>&1 && lspci -d 10de: 2>/dev/null | grep -q . && return 0
+    return 1
+}
+
+pick_tree() {
+    LATEST_KERNEL=$(eselect kernel list | awk '{print $2}' | tr -d '[]' | grep -E -- "$SOURCE_TREE_RE" | sort -V | tail -n 1 || true)
+    [[ -n "$LATEST_KERNEL" && -d "$SRC_ROOT/$LATEST_KERNEL" ]] || die "no matching kernel source tree found via eselect kernel list ($SOURCE_TREE_RE)"
+}
+
+# genkernel passes AS/AR/CC/LD/NM/OBJCOPY/OBJDUMP/READELF/STRIP to make explicitly (default:
+# gcc/binutils). Command-line make variables beat the LLVM=1 env, so the LLVM tools MUST be
+# handed to genkernel as options, else it silently builds with gcc and LTO_CLANG_THIN vanishes.
+KERNEL_TC_ARGS=(
+    --kernel-cc=clang
+    --kernel-as=clang
+    --kernel-ld=ld.lld
+    --kernel-ar=llvm-ar
+    --kernel-nm=llvm-nm
+    --kernel-objcopy=llvm-objcopy
+    --kernel-objdump=llvm-objdump
+    --kernel-readelf=llvm-readelf
+    --kernel-strip=llvm-strip
+)
+
+check_toolchain() {
+    local a tool
+    for a in "${KERNEL_TC_ARGS[@]}"; do
+        tool=${a#*=}
+        command -v "$tool" >/dev/null || { fail "toolchain: '$tool' (genkernel ${a%%=*}) not found in PATH"; return 0; }
+    done
+    local cv
+    cv=$(clang --version) || die "clang --version failed"
+    if [[ "$cv" == *clang* ]]; then ok "toolchain: kernel will be built with $(sed -n 1p <<<"$cv"), ld.lld, llvm-*"
+    else fail "toolchain: 'clang' does not identify as clang"; fi
+}
+
+# The built .config records which compiler actually ran. Anything but clang means the
+# LLVM tools were not honoured: abort before /boot is touched.
+check_built_compiler() { # <built .config>
+    local cc
+    cc=$(sed -n 's/^CONFIG_CC_VERSION_TEXT=//p' "$1")
+    if [[ "$cc" == *clang* && "$cc" != *gcc* ]]; then ok "built with $cc"
+    else die "kernel was NOT built with clang (CONFIG_CC_VERSION_TEXT=${cc:-<missing>}): genkernel ignored the LLVM tools. Nothing installed to /boot"; fi
+}
+
+# Releases between two kernel versions (7.1.5 vs 7.3.6 -> 2). Any major bump counts as stale.
+release_gap() { # <older kv> <newer kv>
+    local a=${1%%-*} b=${2%%-*} an bn
+    if [[ "${a%%.*}" != "${b%%.*}" ]]; then echo 99; return 0; fi
+    an=${a#*.}; an=${an%%.*}
+    bn=${b#*.}; bn=${bn%%.*}
+    echo $(( bn - an ))
+}
+
+# A pending kernel that has already booted (running == pending) but was never promoted
+# leaves the saved default stuck on an old kernel. Once that default is
+# AUTOPROMOTE_MIN_GAP releases behind, promote the booted kernel before building the next.
+# The booted-OK proof is the same one --promote relies on: uname -r == PENDING.
+autopromote_if_due() {
+    [[ -f "$STATE_FILE" ]] || return 0
+    local pending previous running gap
+    pending=$(sed -n 's/^PENDING=//p' "$STATE_FILE")
+    previous=$(sed -n 's/^PREVIOUS=//p' "$STATE_FILE")
+    [[ -n "$pending" && -n "$previous" ]] || return 0
+    running=$(uname -r)
+    if [[ "$running" != "$pending" ]]; then
+        ok "auto-promote: skipped, pending $pending has not been booted (running $running)"
+        return 0
+    fi
+    gap=$(release_gap "$previous" "$pending")
+    if (( gap < AUTOPROMOTE_MIN_GAP )); then
+        ok "auto-promote: not due (saved default $previous is $gap release(s) behind, threshold $AUTOPROMOTE_MIN_GAP)"
+        return 0
+    fi
+    step "auto-promote $pending (booted OK; saved default $previous is $gap release(s) behind)"
+    if (( DRY )); then ok "dry run: would promote $pending now"; return 0; fi
+    do_promote
+}
+
+main_build() {
+    (( EUID == 0 || ALLOW_NONROOT )) || die "run as root ($ROOT_HINT kernel-update)"
+    [[ -x "$PREFLIGHT" ]] || die "kernel-preflight missing or not executable: $PREFLIGHT"
+    if (( ! DRY )); then
+        command -v genkernel >/dev/null 2>&1 || die "genkernel missing: $ROOT_HINT emerge --ask sys-kernel/genkernel"
+    fi
+    local RUNNING
+    RUNNING=$(uname -r)
+    WORK=$(mktemp -d "$WORK_ROOT/kernel-update.XXXXXX")
+    if (( DRY )); then step "DRY RUN: validation only, nothing will be installed"; fi
+
+    # Pick the newest consistent clang + ld.lld pair (some trees have LLVM 23
+    # clang but only LLVM 22 lld).
+    local llvmdir= chosen_llvm=
+    for llvmdir in $(printf '%s\n' /usr/lib/llvm/*/bin | sort -V); do
+        [[ -x "$llvmdir/clang" && -x "$llvmdir/ld.lld" ]] || continue
+        chosen_llvm=$llvmdir
+    done
+    if [[ -n "$chosen_llvm" ]]; then
+        PATH="$chosen_llvm:$PATH"
+        export PATH
+    fi
+
+    # Toolchain: clang/llvm (unchanged)
+    export LLVM=1 LLVM_IAS=1 LD=ld.lld
+    unset KCFLAGS
+    if (( VERBOSE )); then export KBUILD_VERBOSE=1; else unset KBUILD_VERBOSE; fi
+
+    # Strip --ask inherited from make.conf EMERGE_DEFAULT_OPTS (hangs quiet mode).
+    export EMERGE_DEFAULT_OPTS="--with-bdeps=y --jobs=4 --load-average=20 --keep-going --quiet-build=y"
+
+    step "auto-promote check"
+    autopromote_if_due
+
+    if (( ! DRY )); then
+        step "emerge $SOURCE_PKG"
+        if (( VERBOSE )); then
+            emerge --oneshot "$SOURCE_PKG" || die "emerge $SOURCE_PKG failed"
+        else
+            emerge --oneshot --quiet "$SOURCE_PKG" >>"$LOG" 2>&1 \
+                || die "emerge $SOURCE_PKG failed, see $LOG"
+        fi
+        ok "emerge done"
+    fi
+
+    step "select kernel tree"
+    pick_tree
+    local SRC
+    if (( DRY )); then
+        SRC=$SRC_ROOT/$LATEST_KERNEL
+    else
+        eselect kernel set "$LATEST_KERNEL" >/dev/null || die "eselect kernel set $LATEST_KERNEL failed"
+        SRC=$SRC_ROOT/linux
+    fi
+    ok "$LATEST_KERNEL"
+
+    # Unique version for this build. Predicted here, verified against the tree after build.
+    local LV KV KBASE
+    LV="-x86_64-b$(date +%y%m%d%H%M)"
+    KBASE=$(awk -F' *= *' 'NR <= 20 && /^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)/ {v[$1] = $2}
+                           END {printf "%s.%s.%s%s", v["VERSION"], v["PATCHLEVEL"], v["SUBLEVEL"], v["EXTRAVERSION"]}' "$SRC/Makefile")
+    KV=$KBASE$LV
+    [[ "$KV" != "$RUNNING" ]] || die "new version equals running kernel ($RUNNING): refusing"
+    local p
+    for p in "$MODULES_ROOT/$KV" "$BOOT_DIR/vmlinuz-$KV" "$BOOT_DIR/System.map-$KV" "$BOOT_DIR/initramfs-$KV.img"; do
+        [[ ! -e "$p" ]] || die "$p already exists: refusing to overwrite"
+    done
+    ok "new kernel version: $KV (running: $RUNNING, untouched)"
+
+    if [[ ! -f "$PINNED_CONFIG" ]]; then
+        if (( DRY )); then fail "$PINNED_CONFIG missing"; else
+            if [[ -r "$PROC_CONFIG" ]]; then
+                step "seed pinned config from $PROC_CONFIG"
+                mkdir -p "$(dirname "$PINNED_CONFIG")"
+                zcat "$PROC_CONFIG" > "$PINNED_CONFIG" || die "could not seed $PINNED_CONFIG"
+            elif [[ -r "$BOOT_DIR/config-$(uname -r)" ]]; then
+                step "seed pinned config from $BOOT_DIR/config-$(uname -r)"
+                mkdir -p "$(dirname "$PINNED_CONFIG")"
+                cp "$BOOT_DIR/config-$(uname -r)" "$PINNED_CONFIG" || die "could not seed $PINNED_CONFIG"
+            else
+                die "no config to seed $PINNED_CONFIG from"
+            fi
+        fi
+    fi
+
+    # Work copy: the pinned file is never modified by this script.
+    step "pin config flags (ThinLTO on, PGO off, localversion $LV)"
+    local SCRIPT_CONFIG=$SRC/scripts/config
+    cp "$PINNED_CONFIG" "$WORK/config.in"
+    "$SCRIPT_CONFIG" --file "$WORK/config.in" --enable  LTO_CLANG_THIN
+    if grep -q 'ARCH_SUPPORTS_PGO_CLANG' "$SRC/arch/x86/Kconfig"; then
+        "$SCRIPT_CONFIG" --file "$WORK/config.in" --disable PGO_CLANG
+    fi
+    "$SCRIPT_CONFIG" --file "$WORK/config.in" --set-str LOCALVERSION "$LV"
+
+    step "olddefconfig (resolve against $LATEST_KERNEL)"
+    resolve_config "$SRC" "$WORK/config.in" "$WORK/config.resolved"
+    ok "resolved"
+
+    local KNOWN_GOOD=$WORK/config.knowngood
+    zcat "$PROC_CONFIG" >"$KNOWN_GOOD"
+    check_config_diff "$SRC" "$WORK/config.in" "$WORK/config.resolved" "$KNOWN_GOOD"
+    detect_boot_stack
+    check_required "$WORK/config.resolved" "resolved config"
+
+    step "space and mount checks"
+    check_boot_writable
+    check_space "/boot" "$BOOT_DIR" "$MIN_FREE_BOOT_MIB"
+    check_space "build + modules" "$MODULES_ROOT" $((MIN_FREE_ROOT_GIB * 1024))
+
+    step "GRUB preflight"
+    check_grub_env_writable
+    step "toolchain"
+    check_toolchain
+    check_grub_default_saved
+    gen_grub_cfg "$WORK/grub.cfg.probe"
+    grub_entries "$WORK/grub.cfg.probe" >"$WORK/grub.entries.probe"
+    grub_id_for "$WORK/grub.entries.probe" "$RUNNING"
+    if [[ -n "$GRUB_ID" ]]; then ok "running kernel's menu id: $GRUB_ID"
+    else fail "no menu entry for the running kernel $RUNNING in generated grub config"; fi
+    if (( INITRAMFS_USED )); then
+        grub_has_initrd "$WORK/grub.cfg.probe" "$RUNNING" || fail "generated grub config has no initrd line for $RUNNING"
+    fi
+
+    if (( DRY )); then
+        step "post-build checker self-test against the RUNNING kernel"
+        post_build_checks "$RUNNING" "$BOOT_DIR/vmlinuz-$RUNNING" "$BOOT_DIR/System.map-$RUNNING" "$BOOT_DIR/initramfs-$RUNNING.img"
+        echo
+        if (( FAILS )); then die "dry run: $FAILS check(s) failed, see above"; fi
+        ok "dry run: all checks passed. Real run would build $KV from $LATEST_KERNEL"
+        return 0
+    fi
+
+    # ------------------------------------------------------------- real build
+    rm -f "$SRC/.config"   # wipe stale .config so genkernel uses --kernel-config
+    mkdir -p "$WORK/boot"
+
+    step "genkernel build"
+    # NOTE: --bootloader=grub2 is intentionally OMITTED (grub-mkconfig races depmod /
+    # grub-probe module autoload and can wedge in D state). We run grub-mkconfig
+    # ourselves below after sync + udevadm settle, with visible stdout.
+    # --bootdir stages kernel/System.map/initramfs OUTSIDE /boot until checks pass.
+    local GENKERNEL_TARGET=all
+    if (( ! INITRAMFS_USED )); then GENKERNEL_TARGET=kernel; fi
+    local -a GENKERNEL_ARGS=(
+        --kernel-config="$WORK/config.in"
+        --kernel-localversion="$LV"
+        --bootdir="$WORK/boot"
+        --no-mrproper
+        --clean
+        --logfile="$LOG"
+        --makeopts="-j$(nproc)"
+        "${KERNEL_TC_ARGS[@]}"
+    )
+    if (( VERBOSE )); then
+        GENKERNEL_ARGS+=( --loglevel=5 )
+        genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" || die "genkernel failed, see $LOG"
+    else
+        GENKERNEL_ARGS+=( --loglevel=1 )
+        genkernel "${GENKERNEL_ARGS[@]}" "$GENKERNEL_TARGET" >/dev/null \
+            || die "genkernel failed, see $LOG (tail -100 $LOG)"
+    fi
+    ok "kernel built (staged in $WORK/boot)"
+
+    local BUILT_KV
+    BUILT_KV=$(<"$SRC/include/config/kernel.release")
+    [[ "$BUILT_KV" == "$KV" ]] || die "built kernel.release '$BUILT_KV' != predicted '$KV'; nothing installed to /boot"
+
+    step "built config vs validated config"
+    check_built_compiler "$SRC/.config"
+    config_tsv "$SRC/.config" >"$WORK/built.tsv"
+    diff_tsv "$WORK/res.tsv" "$WORK/built.tsv" "$WORK/kconfig.syms" \
+        | awk -F'\t' '{printf "    %-8s %-40s %s -> %s\n", $1, $2, $3, $4}'
+    check_required "$SRC/.config" "BUILT config"
+
+    step "rebuild out-of-tree modules"
+    if [[ ! -f "$SRC/Module.symvers" ]]; then
+        step "Module.symvers missing, running modules_prepare"
+        ( cd "$SRC" && make modules_prepare ) >>"$LOG" 2>&1 || die "modules_prepare failed, see $LOG"
+    fi
+    if (( VERBOSE )); then
+        emerge @module-rebuild || die "@module-rebuild failed; nothing installed to /boot"
+    else
+        emerge --quiet @module-rebuild >>"$LOG" 2>&1 \
+            || die "@module-rebuild failed, see $LOG; nothing installed to /boot (rerun: emerge @module-rebuild)"
+    fi
+    ok "out-of-tree modules rebuilt"
+
+    post_build_checks "$KV" "$WORK/boot/vmlinuz-$KV" "$WORK/boot/System.map-$KV" "$WORK/boot/initramfs-$KV.img"
+    if have_nvidia; then
+        [[ -n "$(find "$MODULES_ROOT/$KV" -name 'nvidia.ko*' -print -quit)" ]] \
+            || die "nvidia.ko missing under $MODULES_ROOT/$KV; nothing installed to /boot"
+        ok "nvidia.ko present for $KV"
+    else
+        ok "nvidia module not required on this machine"
+    fi
+    local need_mib=0 f
+    for f in "$WORK"/boot/*-"$KV"*; do need_mib=$(( need_mib + $(stat -c %s "$f") / 1048576 + 1 )); done
+    check_space "/boot for staged files" "$BOOT_DIR" $(( need_mib * 2 + MIN_FREE_BOOT_MIB ))
+    (( FAILS == 0 )) || die "checks failed; nothing installed to /boot"
+
+    step "kernel-preflight gate 1"
+    local -a PRE1=(
+        --gate 1
+        --new-kernel "$KV"
+        --running-kernel "$RUNNING"
+        --new-config "$SRC/.config"
+        --new-image "$WORK/boot/vmlinuz-$KV"
+        --new-system-map "$WORK/boot/System.map-$KV"
+    )
+    if (( INITRAMFS_USED )); then
+        PRE1+=( --new-initramfs "$WORK/boot/initramfs-$KV.img" )
+    fi
+    PRE1+=(
+        --new-modules-dir "$MODULES_ROOT/$KV"
+        --running-modules-dir "$MODULES_ROOT/$RUNNING"
+        --boot-dir "$BOOT_DIR"
+        --modules-root "$MODULES_ROOT"
+        --sysfs-root "$SYSFS_ROOT"
+        --proc-config "$PROC_CONFIG"
+        --root-target "$ROOT_TARGET"
+        --live-grub "$GRUB_CFG"
+        --initramfs-mode "$INITRAMFS_MODE"
+    )
+    if [[ -n "$PRUNE_PLAN" ]]; then PRE1+=( --prune-plan "$PRUNE_PLAN" ); else PRE1+=( --no-prune ); fi
+    "$PREFLIGHT" "${PRE1[@]}" || die "kernel-preflight gate 1 failed; nothing installed to /boot"
+
+    step "install to /boot (new names only, never overwriting)"
+    BOOT_NEW_KV=$KV
+    BOOT_RUNNING_KV=$RUNNING
+    BOOT_INSTALL_STARTED=1
+    local f tmp final
+    local -a BOOT_FILES=("vmlinuz-$KV" "System.map-$KV")
+    if (( INITRAMFS_USED )); then BOOT_FILES+=("initramfs-$KV.img"); fi
+    for f in "${BOOT_FILES[@]}"; do
+        tmp=$BOOT_DIR/.$f.tmp
+        final=$BOOT_DIR/$f
+        [[ ! -e "$final" && ! -e "$tmp" ]] || die "$final or $tmp already exists: refusing to overwrite"
+        BOOT_CLEANUP_PATHS+=("$tmp")
+        cp -a "$WORK/boot/$f" "$tmp"
+        cmp -s "$WORK/boot/$f" "$tmp" || die "copy of $f corrupted"
+        BOOT_RENAME_TMP=$tmp
+        BOOT_RENAME_FINAL=$final
+        mv -n "$tmp" "$final"
+        [[ ! -e "$tmp" ]] || die "mv -n refused to move $f"
+        BOOT_CLEANUP_PATHS+=("$final")
+        BOOT_RENAME_TMP=
+        BOOT_RENAME_FINAL=
+    done
+    if (( INITRAMFS_USED )); then
+        ok "installed $BOOT_DIR/{vmlinuz,System.map,initramfs}-$KV"
+    else
+        ok "installed $BOOT_DIR/{vmlinuz,System.map}-$KV"
+    fi
+
+    step "grub-mkconfig"
+    gen_grub_cfg "$WORK/grub.cfg.new"
+    grub_entries "$WORK/grub.cfg.new" >"$WORK/grub.entries.new"
+    local NEW_ID RUN_ID
+    grub_id_for "$WORK/grub.entries.new" "$KV";      NEW_ID=$GRUB_ID
+    grub_id_for "$WORK/grub.entries.new" "$RUNNING"; RUN_ID=$GRUB_ID
+    [[ -n "$NEW_ID" ]] || die "grub.cfg has no entry for the NEW kernel $KV: grub.cfg NOT replaced (files are in /boot, safe to rerun grub-mkconfig)"
+    [[ -n "$RUN_ID" ]] || die "grub.cfg has no entry for the RUNNING kernel $RUNNING: grub.cfg NOT replaced"
+    if (( INITRAMFS_USED )); then
+        grub_has_initrd "$WORK/grub.cfg.new" "$KV"      || die "no initrd line for $KV in new grub.cfg: NOT replaced"
+        grub_has_initrd "$WORK/grub.cfg.new" "$RUNNING" || die "no initrd line for $RUNNING in new grub.cfg: NOT replaced"
+    fi
+    ok "new grub.cfg has both entries:"
+    printf '      new:     %s\n      running: %s\n' "$NEW_ID" "$RUN_ID"
+
+    step "kernel-preflight gate 2"
+    local -a PRE2=(
+        --gate 2
+        --new-kernel "$KV"
+        --running-kernel "$RUNNING"
+        --new-image "$BOOT_DIR/vmlinuz-$KV"
+        --new-system-map "$BOOT_DIR/System.map-$KV"
+        --staged-image "$WORK/boot/vmlinuz-$KV"
+        --staged-system-map "$WORK/boot/System.map-$KV"
+    )
+    if (( INITRAMFS_USED )); then
+        PRE2+=(
+            --new-initramfs "$BOOT_DIR/initramfs-$KV.img"
+            --staged-initramfs "$WORK/boot/initramfs-$KV.img"
+        )
+    fi
+    PRE2+=(
+        --running-modules-dir "$MODULES_ROOT/$RUNNING"
+        --boot-dir "$BOOT_DIR"
+        --modules-root "$MODULES_ROOT"
+        --sysfs-root "$SYSFS_ROOT"
+        --proc-config "$PROC_CONFIG"
+        --root-target "$ROOT_TARGET"
+        --live-grub "$GRUB_CFG"
+        --candidate-grub "$WORK/grub.cfg.new"
+        --initramfs-mode "$INITRAMFS_MODE"
+    )
+    if [[ -n "$PRUNE_PLAN" ]]; then PRE2+=( --prune-plan "$PRUNE_PLAN" ); else PRE2+=( --no-prune ); fi
+    "$PREFLIGHT" "${PRE2[@]}" || die "kernel-preflight gate 2 failed; live GRUB unchanged"
+    BOOT_GATE2_PASSED=1
+
+    make_grub_backup
+    cp "$WORK/grub.cfg.new" "$GRUB_CFG.new"
+    mv -f "$GRUB_CFG.new" "$GRUB_CFG"
+    ok "grub.cfg replaced (previous saved as $GRUB_BACKUP)"
+
+    # Order matters: default = known-good running kernel FIRST, then one-shot new kernel.
+    grub-set-default "$RUN_ID"
+    grub-reboot "$NEW_ID"
+    mkdir -p "$STATE_DIR"
+    printf 'PENDING=%s\nPREVIOUS=%s\n' "$KV" "$RUNNING" >"$STATE_FILE"
+
+    step "done"
+    printf '    log: %s\n' "$LOG"
+    cat <<EOF
+    Next boot: $KV  (ONE-SHOT; default stays $RUNNING)
+    1. reboot
+    2. if it boots and works:  $ROOT_HINT kernel-update --promote
+       if it fails / you reset: GRUB falls back to $RUNNING on the next boot
+EOF
+}
+
+# ---------------------------------------------------------------- promote mode
+
+main_promote() {
+    (( EUID == 0 || ALLOW_NONROOT )) || die "run as root ($ROOT_HINT kernel-update --promote)"
+    WORK=$(mktemp -d "$WORK_ROOT/kernel-update.XXXXXX")
+    do_promote
+}
+
+# Needs root and $WORK. Shared by --promote and the auto-promote at the start of a build.
+do_promote() {
+    [[ -f "$STATE_FILE" ]] || die "no pending build ($STATE_FILE missing)"
+    local PENDING PREVIOUS RUNNING
+    PENDING=$(sed -n 's/^PENDING=//p' "$STATE_FILE")
+    PREVIOUS=$(sed -n 's/^PREVIOUS=//p' "$STATE_FILE")
+    RUNNING=$(uname -r)
+    if [[ -z "$PENDING" ]] && grep -q '^CURRENT=' "$STATE_FILE"; then
+        die "nothing to promote: last build already promoted ($(sed -n 's/^CURRENT=//p' "$STATE_FILE"))"
+    fi
+    [[ -n "$PENDING" && -n "$PREVIOUS" ]] || die "state file $STATE_FILE is malformed"
+    [[ "$RUNNING" == "$PENDING" ]] \
+        || die "running kernel is $RUNNING but the pending build is $PENDING: boot the new kernel first (not promoting)"
+    [[ -e "$BOOT_DIR/vmlinuz-$PENDING" && -e "$BOOT_DIR/vmlinuz-$PREVIOUS" ]] \
+        || die "kernel files for $PENDING or $PREVIOUS missing from $BOOT_DIR"
+
+    step "promote $PENDING (fallback: $PREVIOUS)"
+    grub_entries "$GRUB_CFG" >"$WORK/grub.entries.cur"
+    grub_id_for "$WORK/grub.entries.cur" "$PENDING"
+    [[ -n "$GRUB_ID" ]] || die "no menu entry for $PENDING in $GRUB_CFG"
+    grub-set-default "$GRUB_ID"
+    ok "default boot entry = $GRUB_ID"
+
+    # Prune: only kernels built by this script, never the promoted/fallback/running one.
+    step "prune old managed kernels (keeping $PENDING + $PREVIOUS)"
+    local f kv pruned=0
+    for f in "$BOOT_DIR"/vmlinuz-*; do
+        kv=${f#"$BOOT_DIR"/vmlinuz-}
+        [[ "$kv" =~ $MANAGED_RE ]] || continue
+        [[ "$kv" != "$PENDING" && "$kv" != "$PREVIOUS" && "$kv" != "$RUNNING" ]] || continue
+        echo "    removing $kv"
+        rm -f "$BOOT_DIR/vmlinuz-$kv" "$BOOT_DIR/System.map-$kv" "$BOOT_DIR/initramfs-$kv.img" \
+              "$(dirname "$PINNED_CONFIG")/kernel-config-$kv"
+        rm -rf "$MODULES_ROOT/$kv"
+        pruned=$((pruned + 1))
+    done
+    if (( pruned )); then
+        gen_grub_cfg "$WORK/grub.cfg.new"
+        grub_entries "$WORK/grub.cfg.new" >"$WORK/grub.entries.new"
+        grub_id_for "$WORK/grub.entries.new" "$PENDING";  [[ -n "$GRUB_ID" ]] || die "pruned grub.cfg lost $PENDING: NOT replaced"
+        grub_id_for "$WORK/grub.entries.new" "$PREVIOUS"; [[ -n "$GRUB_ID" ]] || die "pruned grub.cfg lost $PREVIOUS: NOT replaced"
+        make_grub_backup
+        cp "$WORK/grub.cfg.new" "$GRUB_CFG.new"
+        mv -f "$GRUB_CFG.new" "$GRUB_CFG"
+        ok "grub.cfg regenerated after pruning $pruned kernel(s) (previous saved as $GRUB_BACKUP)"
+    else
+        ok "nothing to prune"
+    fi
+
+    printf 'CURRENT=%s\nFALLBACK=%s\n' "$PENDING" "$PREVIOUS" >"$STATE_FILE"
+    step "done"
+}
+
+# Run only when executed, not when sourced (lets the functions be tested in isolation).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    case "$MODE" in
+        build)   main_build ;;
+        promote) main_promote ;;
+    esac
+fi

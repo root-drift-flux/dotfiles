@@ -1,0 +1,722 @@
+#!/bin/bash
+# Read-only boot safety gates for kernel-update.
+
+set -u -o pipefail
+
+BOOT_DIR=${KERNEL_PREFLIGHT_BOOT_DIR:-/boot}
+MODULES_ROOT=${KERNEL_PREFLIGHT_MODULES_ROOT:-/lib/modules}
+SYSFS_ROOT=${KERNEL_PREFLIGHT_SYSFS_ROOT:-/sys}
+PROC_CONFIG=${KERNEL_PREFLIGHT_PROC_CONFIG:-/proc/config.gz}
+ROOT_TARGET=${KERNEL_PREFLIGHT_ROOT_TARGET:-/}
+LIVE_GRUB=${KERNEL_PREFLIGHT_LIVE_GRUB:-$BOOT_DIR/grub/grub.cfg}
+RUNNING_KV=${KERNEL_PREFLIGHT_RUNNING_KERNEL:-}
+INITRAMFS_MODE=${KERNEL_PREFLIGHT_INITRAMFS_MODE:-auto}
+
+FINDMNT=${KP_FINDMNT:-findmnt}
+LSBLK=${KP_LSBLK:-lsblk}
+DF=${KP_DF:-df}
+FILE=${KP_FILE:-file}
+STAT=${KP_STAT:-stat}
+CMP=${KP_CMP:-cmp}
+UNAME=${KP_UNAME:-uname}
+DMESG=${KP_DMESG:-dmesg}
+MODINFO=${KP_MODINFO:-modinfo}
+GRUB_SCRIPT_CHECK=${KP_GRUB_SCRIPT_CHECK:-grub-script-check}
+CPIO=${KP_CPIO:-cpio}
+XZ=${KP_XZ:-xz}
+ZSTD=${KP_ZSTD:-zstd}
+GZIP=${KP_GZIP:-gzip}
+LZ4=${KP_LZ4:-lz4}
+READLINK=${KP_READLINK:-readlink}
+
+GATE=
+NEW_KV=
+NEW_CONFIG=
+NEW_IMAGE=
+NEW_SYSTEM_MAP=
+NEW_INITRAMFS=
+NEW_MODULES_DIR=
+RUNNING_MODULES_DIR=
+RUNNING_IMAGE=
+RUNNING_SYSTEM_MAP=
+RUNNING_INITRAMFS=
+STAGED_IMAGE=
+STAGED_SYSTEM_MAP=
+STAGED_INITRAMFS=
+CANDIDATE_GRUB=
+PRUNE_PLAN=
+NO_PRUNE=0
+
+FAILS=0
+INITRAMFS_REQUIRED=0
+ARCHIVE_LIST=
+NEW_ARCHIVE_LIST=
+RUNNING_ARCHIVE_LIST=
+RUNNING_CONFIG=
+ROOT_SRC=
+ROOT_FSTYPE=
+ROOT_DISK=
+GRUB_ENTRY=
+GRUB_ROOT=
+MODULE_FILE=
+declare -A NEW_ROOT_VALUES=()
+declare -A SEEN_RELS=()
+ROOT_MODULE_RELS=()
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
+pass() { printf 'PASS: %s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+usage() {
+    printf '%s\n' \
+        'kernel-preflight --gate 1|2 --new-kernel KV [options]' \
+        'Common paths: --running-kernel KV --boot-dir DIR --modules-root DIR' \
+        '  --sysfs-root DIR --proc-config FILE --root-target PATH --live-grub FILE' \
+        '  --running-modules-dir DIR --running-image FILE --running-system-map FILE' \
+        '  --running-initramfs FILE --initramfs-mode auto|required|none' \
+        '  --prune-plan FILE | --no-prune' \
+        'Gate 1: --new-config FILE --new-image FILE --new-system-map FILE' \
+        '  --new-initramfs FILE --new-modules-dir DIR' \
+        'Gate 2: --candidate-grub FILE --new-image FILE --new-system-map FILE' \
+        '  --new-initramfs FILE --staged-image FILE --staged-system-map FILE' \
+        '  --staged-initramfs FILE' \
+        'Helper commands can be overridden with KP_* environment variables.'
+}
+
+need_value() { # option [args...]
+    (($# >= 2)) || {
+        printf 'option %s requires a value\n' "$1" >&2
+        usage >&2
+        exit 2
+    }
+}
+
+while (($#)); do
+    case "$1" in
+        --gate) need_value "$@"; GATE=$2; shift 2 ;;
+        --new-kernel) need_value "$@"; NEW_KV=$2; shift 2 ;;
+        --running-kernel) need_value "$@"; RUNNING_KV=$2; shift 2 ;;
+        --new-config) need_value "$@"; NEW_CONFIG=$2; shift 2 ;;
+        --new-image) need_value "$@"; NEW_IMAGE=$2; shift 2 ;;
+        --new-system-map) need_value "$@"; NEW_SYSTEM_MAP=$2; shift 2 ;;
+        --new-initramfs) need_value "$@"; NEW_INITRAMFS=$2; shift 2 ;;
+        --new-modules-dir) need_value "$@"; NEW_MODULES_DIR=$2; shift 2 ;;
+        --running-modules-dir) need_value "$@"; RUNNING_MODULES_DIR=$2; shift 2 ;;
+        --running-image) need_value "$@"; RUNNING_IMAGE=$2; shift 2 ;;
+        --running-system-map) need_value "$@"; RUNNING_SYSTEM_MAP=$2; shift 2 ;;
+        --running-initramfs) need_value "$@"; RUNNING_INITRAMFS=$2; shift 2 ;;
+        --staged-image) need_value "$@"; STAGED_IMAGE=$2; shift 2 ;;
+        --staged-system-map) need_value "$@"; STAGED_SYSTEM_MAP=$2; shift 2 ;;
+        --staged-initramfs) need_value "$@"; STAGED_INITRAMFS=$2; shift 2 ;;
+        --candidate-grub) need_value "$@"; CANDIDATE_GRUB=$2; shift 2 ;;
+        --boot-dir) need_value "$@"; BOOT_DIR=$2; shift 2 ;;
+        --modules-root) need_value "$@"; MODULES_ROOT=$2; shift 2 ;;
+        --sysfs-root) need_value "$@"; SYSFS_ROOT=$2; shift 2 ;;
+        --proc-config) need_value "$@"; PROC_CONFIG=$2; shift 2 ;;
+        --root-target) need_value "$@"; ROOT_TARGET=$2; shift 2 ;;
+        --live-grub) need_value "$@"; LIVE_GRUB=$2; shift 2 ;;
+        --initramfs-mode) need_value "$@"; INITRAMFS_MODE=$2; shift 2 ;;
+        --prune-plan) need_value "$@"; PRUNE_PLAN=$2; shift 2 ;;
+        --no-prune) NO_PRUNE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+[[ -n "$RUNNING_KV" ]] || RUNNING_KV=$($UNAME -r)
+[[ -n "$NEW_MODULES_DIR" && -n "$NEW_KV" ]] || NEW_MODULES_DIR=$MODULES_ROOT/$NEW_KV
+[[ -n "$RUNNING_MODULES_DIR" ]] || RUNNING_MODULES_DIR=$MODULES_ROOT/$RUNNING_KV
+[[ -n "$RUNNING_IMAGE" ]] || RUNNING_IMAGE=$BOOT_DIR/vmlinuz-$RUNNING_KV
+[[ -n "$RUNNING_SYSTEM_MAP" ]] || RUNNING_SYSTEM_MAP=$BOOT_DIR/System.map-$RUNNING_KV
+[[ -n "$RUNNING_INITRAMFS" ]] || RUNNING_INITRAMFS=$BOOT_DIR/initramfs-$RUNNING_KV.img
+
+if [[ "$GATE" != 1 && "$GATE" != 2 ]] || [[ -z "$NEW_KV" ]] || [[ -z "$RUNNING_KV" ]]; then
+    usage >&2
+    exit 2
+fi
+case "$INITRAMFS_MODE" in auto|required|none) ;; *) usage >&2; exit 2 ;; esac
+if [[ "$NEW_KV" == "$RUNNING_KV" ]]; then
+    printf 'new kernel must differ from running kernel\n' >&2
+    exit 2
+fi
+if [[ "$GATE" == 1 && ( -z "$NEW_CONFIG" || -z "$NEW_IMAGE" || -z "$NEW_SYSTEM_MAP" || -z "$NEW_MODULES_DIR" ) ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ "$GATE" == 2 && ( -z "$CANDIDATE_GRUB" || -z "$NEW_IMAGE" || -z "$NEW_SYSTEM_MAP" || -z "$STAGED_IMAGE" || -z "$STAGED_SYSTEM_MAP" ) ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ -n "$PRUNE_PLAN" && "$NO_PRUNE" == 1 ]]; then
+    printf 'use only one of --prune-plan and --no-prune\n' >&2
+    usage >&2
+    exit 2
+fi
+if [[ -z "$PRUNE_PLAN" && "$NO_PRUNE" != 1 ]]; then
+    printf 'gate requires --prune-plan FILE or --no-prune\n' >&2
+    usage >&2
+    exit 2
+fi
+
+config_value() { # file symbol; prints y, m, n, a string, or <absent>
+    local file=$1 sym=$2 value
+    value=$(sed -n -E "s/^CONFIG_${sym}=(.*)$/\1/p" "$file" 2>/dev/null | tail -n 1)
+    if [[ -n "$value" ]]; then printf '%s\n' "$value"
+    elif grep -q "^# CONFIG_${sym} is not set$" "$file" 2>/dev/null; then printf 'n\n'
+    else printf '<absent>\n'; fi
+}
+
+config_value_text() { # config-text symbol; prints y, m, n, a string, or <absent>
+    local text=$1 sym=$2 value
+    value=$(printf '%s\n' "$text" | sed -n -E "s/^CONFIG_${sym}=(.*)$/\1/p" | tail -n 1)
+    if [[ -n "$value" ]]; then printf '%s\n' "$value"
+    elif printf '%s\n' "$text" | grep -q "^# CONFIG_${sym} is not set$"; then printf 'n\n'
+    else printf '<absent>\n'; fi
+}
+
+root_resolves_to_source() { # root-argument
+    local rootarg=$1 resolved
+    [[ -n "$ROOT_SRC" ]] || return 1
+    rootarg=${rootarg//[\"\']/}
+    [[ -n "$rootarg" ]] || return 1
+    if ! resolved=$($FINDMNT -nvo SOURCE -S "$rootarg" 2>/dev/null); then
+        return 1
+    fi
+    [[ "$resolved" == "$ROOT_SRC" ]]
+}
+
+detect_root_stack() {
+    local stack driver_path driver
+    if ! ROOT_SRC=$($FINDMNT -nvo SOURCE "$ROOT_TARGET"); then
+        fail 'root.source: findmnt failed'; return 1
+    fi
+    if ! ROOT_FSTYPE=$($FINDMNT -nvo FSTYPE "$ROOT_TARGET"); then
+        fail 'root.fstype: findmnt failed'; return 1
+    fi
+    [[ "$ROOT_FSTYPE" == ext4 ]] || { fail "root.fstype: '$ROOT_FSTYPE' is not ext4"; return 1; }
+    if ! stack=$($LSBLK -nrso NAME,TYPE "$ROOT_SRC"); then
+        fail 'root.stack: lsblk failed'; return 1
+    fi
+    local -a lines=()
+    local line
+    while IFS= read -r line; do [[ -z "$line" ]] || lines+=("$line"); done < <(printf '%s\n' "$stack")
+    if ((${#lines[@]} != 2)); then
+        fail "root.stack: expected partition -> NVMe disk, got ${#lines[@]} levels"
+        return 1
+    fi
+    local n1 t1 n2 t2
+    n1=${lines[0]%%[[:space:]]*}
+    t1=${lines[0]##*[[:space:]]}
+    n2=${lines[1]%%[[:space:]]*}
+    t2=${lines[1]##*[[:space:]]}
+    if [[ "$t1" != part || "$t2" != disk ]]; then
+        fail "root.stack: expected part -> disk, got '$t1 -> $t2'"
+        return 1
+    fi
+    ROOT_DISK=$n2
+    local disk_path p
+    if [[ ! -e "$SYSFS_ROOT/class/block/$ROOT_DISK" ]]; then
+        fail "root.driver: sysfs disk path does not exist: $SYSFS_ROOT/class/block/$ROOT_DISK"
+        return 1
+    fi
+    if ! disk_path=$($READLINK -f "$SYSFS_ROOT/class/block/$ROOT_DISK"); then
+        fail "root.driver: cannot resolve $SYSFS_ROOT/class/block/$ROOT_DISK"
+        return 1
+    fi
+    driver_path=
+    p=$disk_path
+    while [[ "$p" != / && "$p" != "$SYSFS_ROOT" ]]; do
+        if [[ -L "$p/driver" ]]; then
+            if ! driver_path=$($READLINK -f "$p/driver"); then
+                fail "root.driver: cannot resolve $p/driver"
+                return 1
+            fi
+            if [[ ! -e "$driver_path" ]]; then
+                fail "root.driver: resolved driver path does not exist: $driver_path"
+                return 1
+            fi
+            if [[ "${driver_path##*/}" == pcieport ]]; then
+                p=$(dirname "$p")
+                driver_path=
+                continue
+            fi
+            break
+        fi
+        p=$(dirname "$p")
+    done
+    if [[ -z "$driver_path" ]]; then
+        fail "root.driver: no driver link found from $SYSFS_ROOT/class/block/$ROOT_DISK"
+        return 1
+    fi
+    driver=${driver_path##*/}
+    [[ "$driver" == nvme ]] || { fail "root.driver: '$driver' is not nvme"; return 1; }
+    pass "root.stack: ext4 on NVMe partition (${n1} -> ${ROOT_DISK})"
+    return 0
+}
+
+grub_entry() { # config kernel-release; sets GRUB_ENTRY to id<TAB>image<TAB>initrds<TAB>root
+    GRUB_ENTRY=$(awk -v kv="$2" '
+        function idof(s,   a) {
+            if (match(s, /\$menuentry_id_option '\''[^'\'']+'\''/)) {
+                split(substr(s, RSTART, RLENGTH), a, "'\''")
+                return a[2]
+            }
+            return ""
+        }
+        function flush(   line) {
+            if (!active) return
+            if (matched) {
+                line = (entryid == "" ? "-" : entryid) "\t" \
+                       (image == "" ? "-" : image) "\t" \
+                       (ramfs == "" ? "-" : ramfs) "\t" \
+                       (rootarg == "" ? "-" : rootarg)
+                if (!have_any) { any_line = line; have_any = 1 }
+                if (!have_adv && entryid ~ /^gnulinux-.+-advanced-/) {
+                    adv_line = line; have_adv = 1
+                }
+            }
+            active = 0
+        }
+        /^[[:space:]]*menuentry[[:space:]]/ {
+            flush()
+            active=1; matched=0; image=""; ramfs=""; rootarg=""; entryid=idof($0)
+            next
+        }
+        active && ($1 == "linux" || $1 == "linuxefi") {
+            image=$2; n=split($2, parts, "/")
+            if (parts[n] == "vmlinuz-" kv) matched=1
+            for (i=3; i<=NF; i++) if ($i ~ /^root=/) rootarg=substr($i, 6)
+            next
+        }
+        active && ($1 == "initrd" || $1 == "initrdefi") {
+            ramfs=""
+            for (i=2; i<=NF; i++) ramfs = ramfs (i > 2 ? " " : "") $i
+            next
+        }
+        active && /^[[:space:]]*}/ { flush(); next }
+        END {
+            flush()
+            if (have_adv) print adv_line
+            else if (have_any) print any_line
+        }
+    ' "$1")
+}
+
+detect_initramfs() {
+    case "$INITRAMFS_MODE" in
+        required) INITRAMFS_REQUIRED=1; return 0 ;;
+        none) INITRAMFS_REQUIRED=0; return 0 ;;
+    esac
+    local log= cfg= sym
+    log=$($DMESG 2>/dev/null || true)
+    if [[ "$log" == *'Freeing initrd memory'* ]]; then
+        INITRAMFS_REQUIRED=1
+        return 0
+    fi
+    if cfg=$($GZIP -dc "$PROC_CONFIG" 2>/dev/null); then
+        for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
+            if [[ $'\n'"$cfg"$'\n' == *$'\n'"CONFIG_${sym}=m"$'\n'* ]]; then
+                INITRAMFS_REQUIRED=1
+                return 0
+            fi
+        done
+        INITRAMFS_REQUIRED=0
+        return 0
+    fi
+    fail 'initramfs.mode: no reliable current-boot evidence'
+    return 1
+}
+
+check_new_config() {
+    [[ -r "$NEW_CONFIG" ]] || { fail "config: unreadable $NEW_CONFIG"; return 1; }
+    local sym value ok=1
+    for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
+        value=$(config_value "$NEW_CONFIG" "$sym")
+        NEW_ROOT_VALUES[$sym]=$value
+        if ((INITRAMFS_REQUIRED)); then
+            [[ "$value" == y || "$value" == m ]] || { fail "config: CONFIG_$sym=$value, need y or m"; ok=0; }
+        else
+            [[ "$value" == y ]] || { fail "config: CONFIG_$sym=$value without initramfs, need y"; ok=0; }
+        fi
+    done
+    if ((INITRAMFS_REQUIRED)); then
+        [[ $(config_value "$NEW_CONFIG" BLK_DEV_INITRD) == y ]] || { fail 'config: CONFIG_BLK_DEV_INITRD is not y'; ok=0; }
+    fi
+    ((ok)) && pass 'config: ext4/NVMe support has the required linkage'
+    return $((!ok))
+}
+
+check_kernel_image() {
+    local ok=1 text
+    if [[ ! -f "$NEW_IMAGE" || ! -s "$NEW_IMAGE" ]]; then
+        fail "kernel.image: missing or empty $NEW_IMAGE"; ok=0
+    else
+        if text=$($FILE -b "$NEW_IMAGE"); then
+            [[ "$text" == *"bzImage, version $NEW_KV "* ]] || { fail "kernel.image: version mismatch: $text"; ok=0; }
+        else
+            fail 'kernel.image: file inspection failed'; ok=0
+        fi
+    fi
+    [[ -f "$NEW_SYSTEM_MAP" && -s "$NEW_SYSTEM_MAP" ]] || { fail "kernel.System.map: missing or empty $NEW_SYSTEM_MAP"; ok=0; }
+    ((ok)) && pass "kernel.image: $NEW_KV image and System.map present"
+    return $((!ok))
+}
+
+list_initramfs() { # image kernel-release [new-config]
+    local image=$1 kv=$2 cfg=${3:-} ty needed=''
+    local -a decode
+    local trailer_matches trailer_count trailer_offset off rest expected trailing
+    ARCHIVE_LIST=
+    [[ -f "$image" && -s "$image" ]] || { fail "initramfs: missing or empty $image"; return 1; }
+    if ! ty=$($FILE -b "$image"); then fail 'initramfs: file inspection failed'; return 1; fi
+    case "$ty" in
+        *XZ*) decode=("$XZ" -dc --); needed=RD_XZ ;;
+        *Zstandard*) decode=("$ZSTD" -dc --); needed=RD_ZSTD ;;
+        *gzip*) decode=("$GZIP" -dc --); needed=RD_GZIP ;;
+        *LZ4*) decode=("$LZ4" -dc --); needed=RD_LZ4 ;;
+        *cpio*) decode=(cat --) ;;
+        *) fail "initramfs: unrecognised format: $ty"; return 1 ;;
+    esac
+    if [[ -n "$cfg" && -n "$needed" ]]; then
+        [[ $(config_value "$cfg" "$needed") == y ]] || { fail "initramfs: CONFIG_$needed is not y"; return 1; }
+    fi
+    if ! trailer_matches=$("${decode[@]}" "$image" | grep -aEob '07070[12][0-9a-fA-F]{104}TRAILER!!!'); then
+        fail "initramfs: cannot completely list $image"
+        return 1
+    fi
+    trailer_count=0
+    trailer_offset=
+    while IFS=: read -r off rest; do
+        [[ -n "$off" ]] || continue
+        if ((trailer_count == 0)); then trailer_offset=$off; fi
+        trailer_count=$((trailer_count + 1))
+    done < <(printf '%s\n' "$trailer_matches")
+    if ((trailer_count != 1)); then
+        fail "initramfs: concatenated or trailing cpio data in $image"
+        return 1
+    fi
+    expected=$(( ((trailer_offset + 124 + 511) / 512) * 512 ))
+    if ! trailing=$("${decode[@]}" "$image" | tail -c +$((expected + 1)) | tr -d '\000' | wc -c); then
+        fail "initramfs: cannot completely list $image"
+        return 1
+    fi
+    trailing=${trailing//[[:space:]]/}
+    if [[ ! "$trailing" =~ ^[0-9]+$ ]]; then
+        fail "initramfs: cannot completely list $image"
+        return 1
+    fi
+    if ((trailing != 0)); then
+        fail "initramfs: concatenated or trailing cpio data in $image"
+        return 1
+    fi
+    if ! ARCHIVE_LIST=$("${decode[@]}" "$image" | "$CPIO" -it); then
+        fail "initramfs: cannot completely list $image"
+        return 1
+    fi
+    [[ -n "$ARCHIVE_LIST" ]] || { fail 'initramfs: empty archive listing'; return 1; }
+    if [[ $'\n'"$ARCHIVE_LIST"$'\n' != *$'\n'"lib/modules/${kv}/"* ]]; then
+        fail "initramfs: no lib/modules/$kv/ subtree"
+        return 1
+    fi
+    pass "initramfs: readable archive contains modules for $kv"
+    return 0
+}
+
+find_module() { # modules-dir logical-name; sets MODULE_FILE
+    local dir=$1 wanted=$2 f base norm
+    wanted=${wanted//-/_}
+    MODULE_FILE=
+    while IFS= read -r f; do
+        base=${f##*/}; base=${base%%.ko*}; norm=${base//-/_}
+        if [[ "$norm" == "$wanted" ]]; then MODULE_FILE=$f; return 0; fi
+    done < <(find "$dir" -type f -name '*.ko*' 2>/dev/null | sort)
+    return 1
+}
+
+collect_module_deps() { # modules-dir module-file; appends ROOT_MODULE_RELS
+    local dir=$1 file=$2 rel left right dep found=0
+    rel=${file#"$dir"/}
+    [[ -z "${SEEN_RELS[$rel]:-}" ]] || return 0
+    SEEN_RELS[$rel]=1
+    ROOT_MODULE_RELS+=("$rel")
+    while IFS=: read -r left right; do
+        [[ "$left" == "$rel" ]] || continue
+        found=1
+        for dep in $right; do
+            if [[ ! -f "$dir/$dep" ]]; then
+                fail "modules: missing dependency $dep for $rel"
+            else
+                collect_module_deps "$dir" "$dir/$dep"
+            fi
+        done
+    done <"$dir/modules.dep"
+    ((found)) || fail "modules: $rel absent from modules.dep"
+}
+
+check_root_modules() { # [modules-dir archive-list kv config-text]
+    local dir=${1:-$NEW_MODULES_DIR} list=${2:-$NEW_ARCHIVE_LIST} kv=${3:-$NEW_KV} cfg=${4:-}
+    local sym value name rel ok=1
+    [[ -s "$dir/modules.dep" && -s "$dir/modules.dep.bin" ]] || {
+        fail "modules: dependency metadata missing in $dir"; return 1;
+    }
+    SEEN_RELS=(); ROOT_MODULE_RELS=()
+    for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
+        if [[ -n "$cfg" ]]; then value=$(config_value_text "$cfg" "$sym")
+        else value=${NEW_ROOT_VALUES[$sym]:-<absent>}; fi
+        [[ "$value" == m ]] || continue
+        case "$sym" in
+            EXT4_FS) name=ext4 ;;
+            NVME_CORE) name=nvme-core ;;
+            BLK_DEV_NVME) name=nvme ;;
+        esac
+        if ! find_module "$dir" "$name"; then
+            fail "modules: $name.ko missing for CONFIG_$sym=m"; ok=0; continue
+        fi
+        collect_module_deps "$dir" "$MODULE_FILE"
+    done
+    if ((INITRAMFS_REQUIRED)); then
+        for rel in "${ROOT_MODULE_RELS[@]}"; do
+            if [[ $'\n'"$list"$'\n' != *$'\n'"lib/modules/$kv/$rel"$'\n'* ]]; then
+                fail "initramfs: missing module lib/modules/$kv/$rel"; ok=0
+            fi
+        done
+    fi
+    ((ok)) && pass 'modules: root-stack modules and dependencies are complete'
+    return $((!ok))
+}
+
+have_nvidia() {
+    [[ -d /proc/driver/nvidia ]] && return 0
+    command -v lspci >/dev/null 2>&1 && lspci -d 10de: 2>/dev/null | grep -q . && return 0
+    return 1
+}
+
+check_nvidia() {
+    local dir=$NEW_MODULES_DIR name ver ok=1
+    [[ -s "$dir/modules.dep" && -s "$dir/modules.dep.bin" ]] || {
+        fail "nvidia: dependency metadata missing in $dir"; return 1;
+    }
+    SEEN_RELS=(); ROOT_MODULE_RELS=()
+    for name in nvidia nvidia-modeset nvidia-drm; do
+        if ! find_module "$dir" "$name"; then
+            fail "nvidia: required module $name is missing"; ok=0; continue
+        fi
+        if ! ver=$($MODINFO -F vermagic "$MODULE_FILE"); then
+            fail "nvidia: modinfo failed for $name"; ok=0
+        elif [[ "${ver%% *}" != "$NEW_KV" ]]; then
+            fail "nvidia: $name vermagic '$ver' does not match $NEW_KV"; ok=0
+        fi
+        collect_module_deps "$dir" "$MODULE_FILE"
+    done
+    if ! find_module "$dir" nvidia-uvm; then
+        warn 'nvidia-uvm is absent (optional)'
+    fi
+    ((ok)) && pass 'nvidia: required modules match the new kernel'
+    return $((!ok))
+}
+
+check_space() {
+    local f size total=0 grub_size avail out required
+    for f in "$NEW_IMAGE" "$NEW_SYSTEM_MAP" "$NEW_INITRAMFS"; do
+        [[ -n "$f" ]] || continue
+        if ! size=$($STAT -c %s "$f"); then fail "space: stat failed for $f"; return 1; fi
+        [[ "$size" =~ ^[0-9]+$ ]] || { fail "space: invalid size for $f"; return 1; }
+        total=$((total + size))
+    done
+    if ! grub_size=$($STAT -c %s "$LIVE_GRUB"); then fail 'space: cannot stat live GRUB config'; return 1; fi
+    if ! out=$($DF -P -B1 "$BOOT_DIR"); then fail 'space: df failed'; return 1; fi
+    avail=$(printf '%s\n' "$out" | awk 'NR==2 {print $4}')
+    [[ "$avail" =~ ^[0-9]+$ ]] || { fail 'space: malformed df output'; return 1; }
+    required=$((2 * total + 2 * grub_size + 512 * 1024 * 1024))
+    if ((avail < required)); then
+        fail "space: $avail bytes available, $required required including 512 MiB reserve"
+        return 1
+    fi
+    pass "space: $avail bytes available, $required required"
+    return 0
+}
+
+check_prune_plan() {
+    if [[ "$NO_PRUNE" == 1 ]]; then
+        pass 'prune: no pruning planned'
+        return 0
+    fi
+    [[ -r "$PRUNE_PLAN" ]] || { fail "prune: unreadable $PRUNE_PLAN"; return 1; }
+    local ok=1 kv
+    for kv in "$NEW_KV" "$RUNNING_KV"; do
+        if grep -Fq "$kv" "$PRUNE_PLAN"; then fail "prune: protected kernel $kv is listed"; ok=0; fi
+    done
+    ((ok)) && pass 'prune: new and running kernels are protected'
+    return $((!ok))
+}
+
+check_fallback_artifacts() {
+    local ok=1 text config_ok sym value
+    if [[ -f "$RUNNING_IMAGE" && -s "$RUNNING_IMAGE" ]]; then
+        if text=$($FILE -b "$RUNNING_IMAGE"); then
+            [[ "$text" == *"bzImage, version $RUNNING_KV "* ]] || { fail "fallback: image version mismatch: $text"; ok=0; }
+        else
+            fail 'fallback: image inspection failed'; ok=0
+        fi
+    else
+        fail "fallback: missing $RUNNING_IMAGE"; ok=0
+    fi
+    [[ -f "$RUNNING_SYSTEM_MAP" && -s "$RUNNING_SYSTEM_MAP" ]] || { fail "fallback: missing $RUNNING_SYSTEM_MAP"; ok=0; }
+    [[ -s "$RUNNING_MODULES_DIR/modules.dep" && -s "$RUNNING_MODULES_DIR/modules.dep.bin" ]] || {
+        fail "fallback: module metadata missing for $RUNNING_KV"; ok=0;
+    }
+    if ((INITRAMFS_REQUIRED)); then
+        if list_initramfs "$RUNNING_INITRAMFS" "$RUNNING_KV"; then
+            RUNNING_ARCHIVE_LIST=$ARCHIVE_LIST
+            if RUNNING_CONFIG=$($GZIP -dc "$PROC_CONFIG" 2>/dev/null); then
+                config_ok=1
+                for sym in EXT4_FS NVME_CORE BLK_DEV_NVME; do
+                    value=$(config_value_text "$RUNNING_CONFIG" "$sym")
+                    if [[ "$value" != y && "$value" != m ]]; then
+                        fail "fallback: CONFIG_$sym=$value, need y or m in running config"; ok=0; config_ok=0
+                    fi
+                done
+                if ((config_ok)); then
+                    check_root_modules "$RUNNING_MODULES_DIR" "$RUNNING_ARCHIVE_LIST" "$RUNNING_KV" "$RUNNING_CONFIG" || ok=0
+                fi
+            else
+                fail "fallback: cannot read running config $PROC_CONFIG"; ok=0
+            fi
+        else
+            ok=0
+        fi
+    fi
+    check_prune_plan || ok=0
+    ((ok)) && pass "fallback: running kernel $RUNNING_KV is retained"
+    return $((!ok))
+}
+
+validate_grub_entry() { # config kv expected-image expected-initrd missing-message prefix
+    local cfg=$1 kv=$2 expected_image=$3 expected_initramfs=$4 missing_msg=$5 prefix=$6
+    local id image ramfs rootarg token found ok=1
+    grub_entry "$cfg" "$kv"
+    if [[ -z "$GRUB_ENTRY" ]]; then fail "$missing_msg"; return 1; fi
+    IFS=$'\t' read -r id image ramfs rootarg < <(printf '%s\n' "$GRUB_ENTRY")
+    [[ "$image" == "-" ]] && image=
+    [[ "$ramfs" == "-" ]] && ramfs=
+    [[ "$rootarg" == "-" ]] && rootarg=
+    GRUB_ID=$id
+    GRUB_IMAGE=$image
+    GRUB_INITRDS=$ramfs
+    GRUB_ROOT=$rootarg
+    if [[ "$image" != "$expected_image" ]]; then
+        fail "$prefix: entry for $kv has wrong kernel image '$image' (expected '$expected_image')"
+        ok=0
+    fi
+    if ((INITRAMFS_REQUIRED)); then
+        found=0
+        if [[ -n "$ramfs" ]]; then
+            for token in $ramfs; do
+                [[ "$token" != "$expected_initramfs" ]] || found=1
+            done
+        fi
+        if [[ -z "$ramfs" || "$found" != 1 ]]; then
+            fail "$prefix: entry for $kv has wrong or missing initramfs"
+            ok=0
+        fi
+    elif [[ -n "$ramfs" ]]; then
+        fail "$prefix: entry for $kv unexpectedly has an initramfs"
+        ok=0
+    fi
+    if [[ -z "$rootarg" ]]; then
+        fail "$prefix: entry for $kv has no root argument"
+        ok=0
+    fi
+    return $((!ok))
+}
+
+check_live_fallback_entry() {
+    [[ -r "$LIVE_GRUB" ]] || { fail "fallback: unreadable $LIVE_GRUB"; return 1; }
+    validate_grub_entry "$LIVE_GRUB" "$RUNNING_KV" "$RUNNING_IMAGE" "$RUNNING_INITRAMFS" \
+        'fallback: running kernel has no live GRUB entry' fallback || return 1
+    if ! root_resolves_to_source "$GRUB_ROOT"; then
+        fail "fallback: running root '$GRUB_ROOT' does not resolve to the root source ${ROOT_SRC:-<unknown>}"
+        return 1
+    fi
+    pass 'fallback: running kernel has a live GRUB entry'
+    return 0
+}
+
+check_gate1() {
+    local root_ok=1 config_ok=1 archive_ok=1
+    detect_root_stack || root_ok=0
+    detect_initramfs || return
+    check_new_config || config_ok=0
+    check_kernel_image || true
+    if ((INITRAMFS_REQUIRED)); then
+        if list_initramfs "$NEW_INITRAMFS" "$NEW_KV" "$NEW_CONFIG"; then
+            NEW_ARCHIVE_LIST=$ARCHIVE_LIST
+        else
+            archive_ok=0
+        fi
+    fi
+    if ((root_ok && config_ok && archive_ok)); then check_root_modules || true; fi
+    if have_nvidia; then check_nvidia || true; fi
+    check_space || true
+    check_fallback_artifacts || true
+    check_live_fallback_entry || true
+}
+
+check_candidate_entry() { # kernel expected-image expected-initramfs
+    local kv=$1 expected_image=$2 expected_initramfs=$3
+    validate_grub_entry "$CANDIDATE_GRUB" "$kv" "$expected_image" "$expected_initramfs" \
+        "grub: no candidate entry for $kv" grub || return 1
+    pass "grub: candidate entry for $kv has matching artifacts"
+    return 0
+}
+
+check_gate2() {
+    local pair staged installed ok=1 new_root= running_root= new_ok=0 running_ok=0
+    detect_root_stack || true
+    [[ -r "$CANDIDATE_GRUB" ]] || { fail 'grub: candidate is unreadable'; return; }
+    detect_initramfs || return
+    if ! $GRUB_SCRIPT_CHECK "$CANDIDATE_GRUB"; then fail 'grub: grub-script-check rejected candidate'; fi
+    for pair in image system-map initramfs; do
+        case "$pair" in
+            image) staged=$STAGED_IMAGE; installed=$NEW_IMAGE ;;
+            system-map) staged=$STAGED_SYSTEM_MAP; installed=$NEW_SYSTEM_MAP ;;
+            initramfs) staged=$STAGED_INITRAMFS; installed=$NEW_INITRAMFS ;;
+        esac
+        if [[ "$pair" == initramfs ]] && ((!INITRAMFS_REQUIRED)); then continue; fi
+        if [[ ! -f "$installed" || ! -s "$installed" ]]; then
+            fail "installed $pair: missing or empty $installed"; ok=0
+        elif ! $CMP -s "$staged" "$installed"; then
+            fail "installed $pair: differs from staged artifact"; ok=0
+        fi
+    done
+    if check_candidate_entry "$NEW_KV" "$NEW_IMAGE" "$NEW_INITRAMFS"; then
+        new_root=$GRUB_ROOT
+        new_ok=1
+    fi
+    if check_candidate_entry "$RUNNING_KV" "$RUNNING_IMAGE" "$RUNNING_INITRAMFS"; then
+        running_root=$GRUB_ROOT
+        running_ok=1
+    fi
+    if ((running_ok)); then
+        if ! root_resolves_to_source "$running_root"; then
+            fail "grub: running root '$running_root' does not resolve to the root source ${ROOT_SRC:-<unknown>}"
+        elif ((new_ok)); then
+            if [[ "$new_root" != "$running_root" ]] && ! root_resolves_to_source "$new_root"; then
+                fail "grub: new root '$new_root' differs from running root '$running_root'"
+            fi
+        fi
+    fi
+    check_fallback_artifacts || true
+    ((ok)) && pass 'installed artifacts match staged files'
+}
+
+case "$GATE" in
+    1) check_gate1 ;;
+    2) check_gate2 ;;
+esac
+
+if ((FAILS)); then
+    printf 'kernel-preflight gate %s: %d failure(s)\n' "$GATE" "$FAILS" >&2
+    exit 1
+fi
+printf 'kernel-preflight gate %s: all checks passed\n' "$GATE"
+exit 0

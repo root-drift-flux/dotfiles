@@ -1,0 +1,52 @@
+#!/bin/bash
+# Edit /etc/kernels/config-current via menuconfig.
+# Uses KCONFIG_CONFIG so reads+writes target the pinned file directly
+# instead of /usr/src/linux/.config (which kernel-update rewrites).
+
+set -u
+
+PINNED=${KERNEL_UPDATE_PINNED_CONFIG:-/etc/kernels/config-current}
+SRC=${KERNEL_UPDATE_SRC_DIR:-/usr/src/linux}
+
+if command -v doas >/dev/null 2>&1; then
+    ROOT_HINT=doas
+else
+    ROOT_HINT=sudo
+fi
+
+if [[ $EUID -ne 0 ]]; then
+    if command -v doas >/dev/null 2>&1; then
+        exec doas "$0" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        exec sudo -E "$0" "$@"
+    else
+        echo "ERROR: run as root ($ROOT_HINT not found)" >&2
+        exit 1
+    fi
+fi
+
+if [[ ! -f "$PINNED" ]]; then
+    if [[ -r /proc/config.gz ]]; then
+        mkdir -p "$(dirname "$PINNED")"
+        zcat /proc/config.gz > "$PINNED" || exit 1
+        echo "seeded $PINNED from /proc/config.gz"
+    elif [[ -r "/boot/config-$(uname -r)" ]]; then
+        mkdir -p "$(dirname "$PINNED")"
+        cp "/boot/config-$(uname -r)" "$PINNED" || exit 1
+        echo "seeded $PINNED from /boot/config-$(uname -r)"
+    else
+        echo "ERROR: pinned config not found at $PINNED and no seed config available" >&2
+        exit 1
+    fi
+fi
+if [[ ! -d "$SRC" ]] || [[ ! -f "$SRC/Makefile" ]]; then
+    echo "ERROR: kernel source not found at $SRC" >&2
+    echo "fix symlink: $ROOT_HINT eselect kernel list; $ROOT_HINT eselect kernel set <n>" >&2
+    exit 1
+fi
+if [[ "$(readlink -f "$SRC")" == *-zen* ]] && ! grep -q 'ARCH_SUPPORTS_PGO_CLANG' "$SRC/arch/x86/Kconfig"; then
+    echo "WARN: PGO patch not applied to $SRC; CONFIG_PGO_CLANG will not appear" >&2
+    echo "run: $ROOT_HINT emerge --oneshot sys-kernel/zen-sources" >&2
+fi
+
+exec env KCONFIG_CONFIG="$PINNED" make -C "$SRC" menuconfig
