@@ -1,0 +1,2 @@
+# Pin the testing kernel source until 7.4.x is stabilized.
+=sys-kernel/gentoo-sources-7.4.0 ~amd64
