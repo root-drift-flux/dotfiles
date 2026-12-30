@@ -278,6 +278,8 @@ EOF
     # keep modified copies and report them for manual inspection.
     remove_if_matches /usr/local/bin/start-lisgd \
         66e1dc2ce55cc8862ee531087200f58b7cd6a76766d5efe0d84e0830708cb7c2
+    remove_if_matches /usr/local/sbin/world-update \
+        64b41ad2b298890d15016cf43861ee847700e649618e7d2529deb5a66b159014
     remove_if_matches /etc/portage/package.accept_keywords/firefox \
         e9db5533ed9265c7c9d5d062cc4f5c9da9f198df954e4669b7cf24ff3c9dceaa
     remove_if_matches /etc/portage/package.accept_keywords/sway \

@@ -1,0 +1,138 @@
+#!/bin/bash
+# Unattended weekly Gentoo world update.
+# Install: sudo install -m755 /tmp/world-update /usr/local/bin/world-update
+# Run:     sudo world-update
+#
+# Quiet mode: build spam -> log file. Terminal shows only step state + final audit.
+# Check log post-run: /var/log/world-update/latest.log
+
+set -u
+set -o pipefail
+
+[[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
+
+if command -v doas >/dev/null 2>&1; then ROOT_HINT=doas; else ROOT_HINT=sudo; fi
+
+export EMERGE_DEFAULT_OPTS="--with-bdeps=y --jobs=4 --load-average=20 --keep-going --quiet-build=y --quiet"
+
+LOGDIR=/var/log/world-update
+mkdir -p "$LOGDIR"
+TS=$(date +%Y%m%d-%H%M%S)
+LOG="$LOGDIR/world-update-$TS.log"
+ln -sf "$LOG" "$LOGDIR/latest.log"
+
+# fd3 = real stdout. All step output routed to log via run_step redirection.
+exec 3>&1
+
+declare -A STATUS
+declare -A DURATION
+
+run_step() {
+    local name=$1; shift
+    local start=$(date +%s)
+    printf '  %-10s running...' "$name" >&3
+    echo "===== $name start $(date) =====" >>"$LOG"
+    if "$@" >>"$LOG" 2>&1; then
+        STATUS[$name]=OK
+    else
+        STATUS[$name]="FAIL($?)"
+    fi
+    local dur=$(( $(date +%s) - start ))
+    DURATION[$name]=$dur
+    printf '\r  %-10s %-12s %dm%02ds\n' "$name" "${STATUS[$name]}" $((dur/60)) $((dur%60)) >&3
+    echo "===== $name end ${STATUS[$name]} ${dur}s =====" >>"$LOG"
+}
+
+START=$(date +%s)
+{
+    printf '\033[1;36m>>> world-update %s\033[0m\n' "$(date)"
+    printf '    log: %s\n' "$LOG"
+} >&3
+
+# Snapshot kernel-source versions for bump detection
+kernel_snapshot() {
+    find /var/db/pkg/sys-kernel -maxdepth 1 -type d \
+        \( -name '*-sources-*' -o -name 'linux-*' \) -printf '%f\n' 2>/dev/null | sort
+}
+KERNEL_PRE=$(kernel_snapshot)
+
+# emerge --depclean prompts "Would you like to unmerge these packages?"
+# regardless of --ask. With stdout redirected to log, the prompt is invisible
+# and the script hangs forever. Auto-confirm via yes pipe.
+depclean_run() {
+    yes 2>/dev/null | emerge --depclean --quiet
+    return ${PIPESTATUS[1]}
+}
+
+run_step sync          emerge --sync --quiet
+run_step news          eselect news read new
+run_step world         emerge -uDU --newuse --with-bdeps=y --keep-going --quiet-build=y --quiet @world
+run_step preserved     emerge --oneshot --keep-going --quiet-build=y --quiet @preserved-rebuild
+run_step modules       emerge --oneshot --keep-going --quiet-build=y --quiet @module-rebuild
+run_step depclean      depclean_run
+if command -v revdep-rebuild >/dev/null; then
+    run_step revdep    revdep-rebuild -- --keep-going --quiet-build=y --quiet
+else
+    STATUS[revdep]=SKIP; DURATION[revdep]=0
+    printf '  %-10s %s\n' revdep SKIP >&3
+fi
+
+END=$(date +%s)
+TOTAL=$((END - START))
+
+# Kernel source bump detection
+KERNEL_POST=$(kernel_snapshot)
+KERNEL_DIFF=$(diff <(printf '%s\n' "$KERNEL_PRE") <(printf '%s\n' "$KERNEL_POST") || true)
+KERNEL_ADDED=$(printf '%s\n' "$KERNEL_DIFF" | awk '/^>/ {sub(/^> /,""); print}')
+KERNEL_REMOVED=$(printf '%s\n' "$KERNEL_DIFF" | awk '/^</ {sub(/^< /,""); print}')
+
+# -------- audit --------
+AUDIT=$(grep -nE '^!!! |^\* ERROR:|sandbox access violation|^The following (USE|REQUIRED_USE|keyword) changes|Build failed|compilation terminated|undefined reference|ld: cannot|collect2: error|fatal error:|emerge: there are no' "$LOG" \
+        | grep -vE 'world-update|===== ' || true)
+FAIL_PKGS=$(grep -oE '[a-z0-9_+.-]+/[a-z0-9_+.-]+-[0-9][^ )]*' "$LOG" \
+            | awk '/failed|error|ERROR|!!!/' \
+            | sort -u | head -20)
+
+FAIL_COUNT=0
+for k in "${!STATUS[@]}"; do [[ ${STATUS[$k]} == FAIL* ]] && ((FAIL_COUNT++)); done
+
+{
+    printf '\n\033[1;36m>>> summary\033[0m\n'
+    for k in sync news world preserved modules depclean revdep; do
+        d=${DURATION[$k]:-0}
+        printf '    %-10s %-12s %dm%02ds\n' "$k" "${STATUS[$k]:-?}" $((d/60)) $((d%60))
+    done
+    printf '    %-10s %-12s %dh%02dm%02ds\n' total '' $((TOTAL/3600)) $(((TOTAL%3600)/60)) $((TOTAL%60))
+
+    if [[ -n "$KERNEL_ADDED" ]]; then
+        printf '\n\033[1;35m>>> KERNEL SOURCE BUMP\033[0m\n'
+        [[ -n "$KERNEL_REMOVED" ]] && printf '    was: %s\n' $KERNEL_REMOVED
+        printf '    now: %s\n' $KERNEL_ADDED
+        printf '    action: %s kernel-update (rebase patches if .rej appears)\n' "$ROOT_HINT"
+    fi
+
+    if [[ $FAIL_COUNT -eq 0 && -z "$AUDIT" ]]; then
+        printf '\n\033[1;32m>>> clean run, no failures\033[0m\n'
+    else
+        printf '\n\033[1;31m>>> failures detected (%d step fails)\033[0m\n' "$FAIL_COUNT"
+        if [[ -n "$AUDIT" ]]; then
+            printf '    matched error lines:\n'
+            printf '%s\n' "$AUDIT" | sed 's/^/      /' | head -40
+        fi
+        if [[ -n "$FAIL_PKGS" ]]; then
+            printf '\n    packages referenced:\n'
+            printf '%s\n' "$FAIL_PKGS" | sed 's/^/      /'
+        fi
+        printf '\n    investigate: less +/ERROR %s\n' "$LOG"
+    fi
+} >&3
+
+# Also append summary into log for posterity
+{
+    echo
+    echo "===== summary $(date) ====="
+    for k in sync news world preserved modules depclean revdep; do
+        printf '  %-10s %s (%ss)\n' "$k" "${STATUS[$k]:-?}" "${DURATION[$k]:-0}"
+    done
+    printf '  total %ds\n' "$TOTAL"
+} >>"$LOG"
