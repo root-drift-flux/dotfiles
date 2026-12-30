@@ -1,17 +1,15 @@
-# package.accept_keywords# required by brightnessctl (argument)
+# required by brightnessctl (argument)
 =app-misc/brightnessctl-0.5.1 ~amd64
 # required by fuzzel (argument)
 =gui-apps/fuzzel-1.14.1 ~amd64
 # required by yazi (argument)
-=app-misc/yazi-26.1.22 ~amd64
+app-misc/yazi ~amd64
 # required by app-shells/zoxide (argument)
 =app-shells/zoxide-0.10.0 ~amd64
 # required by net-im/discordo (argument)
 =net-im/discordo-0_pre20251202-r1 ~amd64
 # required by gamemode (argument)
 =games-util/gamemode-1.8.2 ~amd64
-# required by gui-wm/river (argument)
-=gui-wm/river-0.4.8 ~amd64
 # required by gui-wm/labwc (argument)
 =gui-wm/labwc-0.20.2 ~amd64
 # required by gui-libs/hyprland-guiutils-0.2.2::hyproverlay
@@ -56,7 +54,7 @@
 =dev-libs/hyprgraphics-0.5.1-r1 ~amd64
 # required by gui-wm/hyprland-0.56.2::hyproverlay
 # required by gui-wm/hyprland (argument)
-=dev-libs/hyprland-protocols-0.7.0 ~amd64
+dev-libs/hyprland-protocols ~amd64
 # required by gui-libs/hyprtoolkit-0.5.4::hyproverlay
 # required by gui-libs/hyprland-guiutils-0.2.2::hyproverlay
 # required by gui-wm/hyprland-0.56.2::hyproverlay[guiutils]
@@ -68,7 +66,7 @@
 =gui-apps/clipman-1.6.5-r2 ~amd64
 # required by gui-apps/hypridle-0.1.8::hyproverlay
 # required by gui-apps/hypridle (argument)
-=dev-cpp/sdbus-c++-2.3.1 ~amd64
+dev-cpp/sdbus-c++ ~amd64
 # required by media-fonts/nerdfonts (argument)
 =media-fonts/nerdfonts-3.5.1 ~amd64
 # required by app-misc/treefetch (argument)
@@ -76,15 +74,26 @@
 # required by app-misc/twertlefetch (argument)
 =app-misc/twertlefetch-1.1.0 ~amd64
 # required by app-misc/fetch (argument)
-=app-misc/fetch-2.3.0 ~amd64
+app-misc/fetch ~amd64
 # required by gui-libs/xdg-desktop-portal-hyprland (argument)
 =gui-libs/xdg-desktop-portal-hyprland-1.4.1 ~amd64
-# required by www-client/firefox-153.2.0::gentoo
-# required by firefox (argument)
-=dev-libs/nss-3.129 ~amd64
-# required by www-client/firefox-153.2.0::gentoo
-# required by firefox (argument)
-=www-client/firefox-l10n-153.2.0 ~amd64
-# required by www-client/firefox-155.0.1::gentoo
-# required by www-client/firefox:rapid (argument)
-=www-client/firefox-l10n-155.0.1 ~amd64
+# required by gui-apps/wf-recorder (argument)
+gui-apps/wf-recorder ~amd64
+# required by sys-libs/gcompat (argument)
+=sys-libs/gcompat-1.1.0 ~amd64
+# required by dev-util/radare2 (argument)
+=dev-util/radare2-6.0.4 ~amd64
+# required by app-shells/ohmyzsh (argument)
+=app-shells/ohmyzsh-9999 **
+# required by app-shells/zsh-async (argument)
+=app-shells/zsh-async-1.8.6 ~amd64
+# required by app-shells/zsh-autosuggestions-0.7.1::guru
+# required by app-shells/zsh-autosuggestions (argument)
+=app-shells/zsh-5.9.2 ~amd64
+# required by app-shells/zsh-autosuggestions (argument)
+=app-shells/zsh-autosuggestions-0.7.1 ~amd64
+# required by app-shells/zsh-autocomplete (argument)
+=app-shells/zsh-autocomplete-25.03.19 ~amd64
+# required by app-misc/glow (argument)
+app-misc/glow ~amd64
+dev-libs/jemalloc ~amd64

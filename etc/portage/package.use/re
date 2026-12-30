@@ -1,0 +1,9 @@
+dev-debug/gdb python
+# required by media-video/mpv-0.41.0-r2::gentoo[vaapi]
+# required by @selected
+# required by @world (argument)
+>=media-libs/libva-2.24.1 X
+# required by media-video/mpv-0.41.0-r2::gentoo[vulkan]
+# required by @selected
+# required by @world (argument)
+>=media-libs/vulkan-loader-1.4.350.0 X
