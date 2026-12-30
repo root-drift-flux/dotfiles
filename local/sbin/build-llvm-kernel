@@ -1,33 +1,134 @@
 #!/bin/sh
-# /usr/local/sbin/build-llvm-kernel — clang + ThinLTO kernel from gentoo-sources,
-# seeded with the working dist-kernel config. Run as root AFTER first boot.
-# The GCC dist-kernel stays installed as the GRUB fallback.
+# /usr/local/sbin/build-llvm-kernel — clang + ThinLTO kernel from gentoo-sources.
+#
+# Boots via GRUB. New kernel versions get no initramfs (installkernel is
+# -dracut), so NVMe and ext4 are built in and GRUB must pass root=PARTUUID=.
+# The only fallback is the previous kernel: keep it until the new one boots.
+#
+# Symbols below exist because removing them broke something:
+#   CRYPTO_*        iwd refuses to start without them (localmodconfig ate them)
+#   SCHED_CLASS_EXT scx/cages
+#   DEBUG_INFO_BTF  scx needs BTF; requires dev-util/pahole installed
+#   BLK_DEV_NVME    must be =y — there is no initramfs to load it
+#   EXT4_FS         same
+#
+# INSTALL_MOD_STRIP is deliberately NOT used: stripping + ThinLTO produced
+# modules the kernel rejected ("disagrees about version of symbol
+# module_layout"). Modules are bigger. Live with it.
+
 set -eu
-PATH="/usr/lib/llvm/22/bin:$PATH"
+unset INSTALL_MOD_STRIP
+
+# LLVM slot moves between updates; take the newest rather than hardcoding.
+LLVMDIR=
+for d in $(ls -d /usr/lib/llvm/*/bin 2>/dev/null | sort -V); do
+    [ -x "$d/clang" ] && [ -x "$d/ld.lld" ] && LLVMDIR=$d
+done
+[ -n "$LLVMDIR" ] || { echo "no LLVM toolchain found in /usr/lib/llvm" >&2; exit 1; }
+PATH="$LLVMDIR:$PATH"
 export PATH
+
+command -v clang >/dev/null || { echo "clang not on PATH ($LLVMDIR)" >&2; exit 1; }
+command -v ld.lld >/dev/null || { echo "ld.lld not on PATH" >&2; exit 1; }
+command -v pahole >/dev/null || {
+    echo "pahole missing: DEBUG_INFO_BTF and scx require dev-util/pahole" >&2
+    exit 1
+}
+
 cd /usr/src/linux
 
+# ---- seed the config ----------------------------------------------------
 if [ ! -f .config ]; then
     if [ -f "/boot/config-$(uname -r)" ]; then
         cp "/boot/config-$(uname -r)" .config
+        echo "seeded from /boot/config-$(uname -r)"
     elif [ -r /proc/config.gz ]; then
         zcat /proc/config.gz > .config
+        echo "seeded from /proc/config.gz"
     else
-        echo "No config to seed from. Boot the dist-kernel first." >&2; exit 1
+        echo "No config to seed from." >&2; exit 1
     fi
 fi
 
 make LLVM=1 LLVM_IAS=1 olddefconfig
-./scripts/config -d LTO_NONE -e LTO_CLANG_THIN
+
+# ---- required symbols ---------------------------------------------------
+./scripts/config -d LTO_NONE -e LTO_CLANG_THIN -e MODULE_COMPRESS_ZSTD
+./scripts/config -e SCHED_CLASS_EXT -e DEBUG_INFO_BTF -e RANDSTRUCT_FULL
+# no initramfs: root must be mountable by the kernel alone
+./scripts/config -e BLK_DEV_NVME -e NVME_CORE -e EXT4_FS
+# iwd's crypto requirements
+./scripts/config -e CRYPTO_USER_API_SKCIPHER -e CRYPTO_ECB -e CRYPTO_CBC \
+                 -e CRYPTO_DES -e CRYPTO_DES3_EDE_X86_64
+# graphics
+./scripts/config -m DRM_XE -e DRM_XE_DISPLAY
+
 make LLVM=1 LLVM_IAS=1 olddefconfig
 
-if ! grep -q '^CONFIG_LTO_CLANG_THIN=y' .config; then
-    echo "ThinLTO did not stick. Check: clang/ld.lld on PATH (env-update && . /etc/profile)," >&2
-    echo "and conflicting options (KASAN, GCOV). Nothing was built." >&2
+# ---- verify before spending an hour compiling ---------------------------
+fail=0
+for sym in LTO_CLANG_THIN MODULE_COMPRESS_ZSTD SCHED_CLASS_EXT DEBUG_INFO_BTF \
+           RANDSTRUCT_FULL CRYPTO_USER_API_SKCIPHER CRYPTO_ECB CRYPTO_CBC \
+           CRYPTO_DES CRYPTO_DES3_EDE_X86_64 DRM_XE_DISPLAY; do
+    grep -q "^CONFIG_${sym}=y" .config || { echo "MISSING: CONFIG_${sym}" >&2; fail=1; }
+done
+# these MUST be built in, not modules — no initramfs to load them
+for sym in BLK_DEV_NVME NVME_CORE EXT4_FS; do
+    grep -q "^CONFIG_${sym}=y" .config || {
+        echo "MISSING (needs =y, not =m): CONFIG_${sym} — root would not mount" >&2
+        fail=1
+    }
+done
+grep -qE "^CONFIG_DRM_XE=(y|m)" .config || { echo "MISSING: CONFIG_DRM_XE — no graphics" >&2; fail=1; }
+grep -qx 'CONFIG_LOCALVERSION="-llvm"' .config || {
+    echo 'MISSING: CONFIG_LOCALVERSION="-llvm" — world-update expects *-llvm modules' >&2
+    fail=1
+}
+grep -q '^CONFIG_LTO_NONE=y' .config && { echo "CONFLICT: CONFIG_LTO_NONE=y" >&2; fail=1; }
+[ "$fail" -eq 0 ] || { echo "Nothing was built." >&2; exit 1; }
+
+echo "building"
+
+# ---- build --------------------------------------------------------------
+make LLVM=1 LLVM_IAS=1 -j"$(nproc)"
+REL=$(make -s LLVM=1 LLVM_IAS=1 kernelrelease)
+make LLVM=1 LLVM_IAS=1 modules_install
+make LLVM=1 LLVM_IAS=1 install
+
+# ---- verify the installed artifacts and boot entry ----------------------
+fail=0
+for f in "/boot/vmlinuz-$REL" "/boot/System.map-$REL" "/boot/config-$REL" "/lib/modules/$REL"; do
+    [ -e "$f" ] || { echo "MISSING installed artifact: $f" >&2; fail=1; }
+done
+# Every GRUB entry for this kernel needs its own initramfs or root=PARTUUID=.
+# A microcode-only initrd line does not count.
+if ! awk -v k="vmlinuz-$REL" -v i="initramfs-$REL.img" '
+    function done_() { if (have) { n++; if (!ok) bad++ } have = 0; ok = 0 }
+    $1 == "linux" { done_(); m = split($2, p, "/")
+                    if (p[m] == k) { have = 1; if ($0 ~ /[ \t]root=PARTUUID=[^ \t]+/) ok = 1 }
+                    next }
+    have && $1 == "initrd" { for (j = 2; j <= NF; j++) { m = split($j, p, "/"); if (p[m] == i) ok = 1 } }
+    $1 == "}" { done_() }
+    END { done_(); exit (n == 0 || bad > 0) }
+' /boot/grub/grub.cfg; then
+    fail=1
+    echo "GRUB entry for $REL is missing, or has neither initramfs-$REL.img nor a non-empty root=PARTUUID=." >&2
+fi
+if [ "$fail" -ne 0 ]; then
+    echo >&2
+    echo "!!! DO NOT REBOOT INTO $REL !!!" >&2
     exit 1
 fi
 
-make LLVM=1 LLVM_IAS=1 -j"$(nproc)"
-make LLVM=1 LLVM_IAS=1 modules_install
-make LLVM=1 LLVM_IAS=1 install      # installkernel -> dracut + grub-mkconfig
-echo "Done. Reboot and pick the non '-dist' entry in GRUB."
+# ---- report -------------------------------------------------------------
+echo
+echo "kernel  : $REL"
+echo "modules : $(du -sh "/lib/modules/$REL" 2>/dev/null | cut -f1)"
+echo "boot    :"
+ls -la /boot/vmlinuz-* 2>/dev/null | sed 's/^/  /'
+echo
+echo "GRUB entries:"
+grep -c menuentry /boot/grub/grub.cfg 2>/dev/null | sed 's/^/  /'
+echo
+echo "After reboot, verify:"
+echo "  uname -r; modprobe xe; rc-service iwd start; ls /sys/kernel/btf/vmlinux"
